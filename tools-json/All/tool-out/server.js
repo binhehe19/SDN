@@ -1285,6 +1285,85 @@ async function analyzeExam(rawText, sampleJsons) {
 }
 
 // ─── AI route generation with full spec context ───
+
+// Added: when no template fits, explain why instead of a bare "write it yourself".
+// Added: the access_key middleware reads db.User; say so when the paper keeps keys in another collection.
+function middlewareWarning(code, jsonData) {
+  if (!code) return code;
+  // Added: the access_key may live in another collection (guests, customers...): read that model instead of db.User
+  const keyCols = Object.entries(jsonData || {}).filter(([, d]) => Array.isArray(d) && d[0] && "access_key" in d[0])
+    .map(([n]) => String(n).replace(/\.json$/i, "").split(".").pop());
+  if (!keyCols.length || keyCols.some(n => n.toLowerCase() === "users")) return code;
+  const model = keyCols[0].replace(/(^|[_-])(\w)/g, (x, s, c) => c.toUpperCase()).replace(/ies$/, "y").replace(/s$/, "");
+  return code.replace(/db\.User\b/g, "db." + model);
+}
+
+function explainNoTemplate(q, jsonData) {
+  const out = [];
+  const raw = String(q.rawQuestion || "");
+  const cols = {};
+  for (const [name, docs] of Object.entries(jsonData || {})) {
+    const key = String(name).replace(/\.json$/i, "").split(".").pop().toLowerCase();
+    const first = Array.isArray(docs) ? docs[0] : null;
+    if (first && typeof first === "object") cols[key] = Object.keys(first);
+  }
+  const names = Object.keys(cols);
+  if (!q.method || !q.url) {
+    out.push("Không đọc được endpoint. Hãy viết trên 1 dòng, ví dụ \"Endpoint: GET /api/rooms\" (không có dấu ` hay ** bao quanh).");
+    return out;
+  }
+  out.push(`Endpoint đọc được: ${q.method} ${q.url}`);
+  if (!names.length) out.push("Chưa nạp file JSON nào: hãy tải các file JSON của đề lên trước.");
+  const [pathPart, queryPart] = q.url.split("?");
+  const segs = pathPart.replace(/^\/api\/?/, "").split("/").filter(Boolean);
+  const params = segs.filter(x => x.startsWith(":")).map(x => x.slice(1));
+  const query = queryPart ? queryPart.split("&").map(x => x.split("=")[0]) : [];
+  if (params.length) out.push(`Tham số trên URL: ${params.join(", ")}`);
+  if (query.length) out.push(`Tham số query: ${query.join(", ")}`);
+  const statics = segs.filter(x => !x.startsWith(":"));
+  const matched = statics.map(seg => {
+    const key = names.find(n => n === seg.toLowerCase() || n === seg.toLowerCase() + "s" || n.replace(/s$/, "") === seg.toLowerCase().replace(/s$/, ""));
+    return { seg, key };
+  });
+  for (const m of matched) {
+    if (m.key) out.push(`"${m.seg}" -> collection ${m.key} (các trường: ${cols[m.key].join(", ")})`);
+    else out.push(`"${m.seg}" không khớp collection nào (các collection: ${names.join(", ") || "không có"})`);
+  }
+  if (!matched.some(m => m.key)) out.push("Không đoạn nào trên URL là tên collection, nên tool không biết câu này đọc dữ liệu nào.");
+  // output fields that the main collection does not have -> come from another collection or are computed
+  const main = matched.filter(m => m.key).map(m => m.key).pop();
+  const listed = (raw.match(/(?:contains?|fields?|includes?|output)\s*:\s*([^\n]+)/i) || [])[1];
+  const outFields = listed ? listed.split(/[,.]/).map(x => x.trim()).filter(x => /^\w+$/.test(x)) : [];
+  if (main && outFields.length) {
+    const foreign = outFields.filter(f => f !== "id" && !cols[main].includes(f));
+    for (const f of foreign) {
+      const owner = names.find(n => n !== main && cols[n].includes(f));
+      out.push(owner ? `Trường "${f}" ở kết quả không có trong ${main}; nó nằm ở ${owner}` : `Trường "${f}" ở kết quả không có trong collection nào, tức là phải tự tính`);
+    }
+  }
+  const kinds = [];
+  if (/aggregate|group by|\bgroup\b|report|revenue/i.test(raw + q.url)) kinds.push("gom nhóm/báo cáo");
+  // parent/child path (/hotels/:id/bookings): say how the child links to the parent
+  const pathCols = matched.filter(m => m.key).map(m => m.key);
+  if (pathCols.length === 2) {
+    const [parent, child] = pathCols;
+    const fk = parent.replace(/s$/, "") + "Id";
+    if (!cols[child].includes(fk)) {
+      const bridge = names.find(n => n !== parent && n !== child && cols[n].includes(fk) && cols[child].includes(n.replace(/s$/, "") + "Id"));
+      out.push(bridge ? `${child} không có ${fk}; nó nối tới ${parent} qua ${bridge} (${child}.${bridge.replace(/s$/, "")}Id -> ${bridge}.${fk})`
+        : `${child} không có ${fk} và không collection nào nối nó tới ${parent}`);
+    }
+  }
+  if (/sort/i.test(raw)) kinds.push("sắp xếp");
+  if (query.length) kinds.push("lọc theo query");
+  if (/overlap|already booked|conflict/i.test(raw)) kinds.push("kiểm tra trùng");
+  if (/access_key|token|authorization/i.test(raw)) kinds.push("xác thực");
+  out.push(`Dạng câu hỏi: ${q.method} ${kinds.join(" + ") || "cơ bản"}${params.length ? " theo tham số URL" : ""}`);
+  for (const note of q._toolNotes || []) out.push(note);
+  out.push("Tool chưa có mẫu nào khớp kiểu kết hợp này - hãy tự viết, hoặc thêm dạng câu này vào tool.");
+  return out;
+}
+
 async function generateRouteFromSpecAI(q, sampleJsons) {
   const modelNames = Object.keys(sampleJsons || {}).map(k => {
     const name = modelNameFromUrl('/api/' + k);
@@ -1324,6 +1403,7 @@ async function generateRouteFromSpecAI(q, sampleJsons) {
       return deterministic;
     }
     console.warn(`[Q${q.id}] Deterministic template was not provably valid: ${[...deterministicIssues, ...deterministicWarnings].join("; ")}`);
+    q._toolNotes = [...(q._toolNotes || []), `Đã thử mẫu "${deterministic.generator || "crud"}" nhưng không qua kiểm tra: ${[...deterministicIssues, ...deterministicWarnings].join("; ")}`];
   }
 
   // Added: an original template answered but failed its checks -> try the fa-* shapes before giving up.
@@ -1341,6 +1421,7 @@ async function generateRouteFromSpecAI(q, sampleJsons) {
         return extra;
       }
       console.warn(`[Q${q.id}] fa template also failed: ${issues.join("; ")}`);
+      q._toolNotes = [...(q._toolNotes || []), `Đã thử mẫu "${extra.generator}" nhưng lỗi: ${issues.join("; ")}`];
     }
   }
 
@@ -1831,15 +1912,16 @@ app.post("/api/codegen", async (req, res) => {
             validationStatus: solution.validationStatus || "review",
             requirementContract: solution.requirementContract || buildRequirementContract(q),
             middlewareFilename: solution.middlewareFilename,
-            middlewareCode: solution.middlewareCode,
+            middlewareCode: middlewareWarning(solution.middlewareCode, jsonData),
           });
         } catch (err) {
           if (AI_ENABLED) {
             console.warn(`[Q${q.id}] AI codegen failed: ${err.message}`);
             throw new Error(`Q${q.id} controller generation failed: ${err.message}`);
           }
-          console.warn(`[Q${q.id}] No template for this question (no-AI mode)`);
-          code = `// Q${q.id} ${q.method} ${q.url}\n// Tool has no template for this kind of question - write it yourself.`;
+          const why = explainNoTemplate(q, jsonData);
+          console.warn(`[Q${q.id}] No template for this question (no-AI mode):\n  - ${why.join("\n  - ")}`);
+          code = `// Q${q.id} ${q.method} ${q.url}\n// Tool chưa có mẫu cho dạng câu này - bạn tự viết (write it yourself).\n// Lý do:\n${why.map(x => "//  - " + x).join("\n")}`;
         }
       }
 
@@ -1962,15 +2044,16 @@ app.post("/api/pipeline", async (req, res) => {
             validationStatus: solution.validationStatus || "review",
             requirementContract: solution.requirementContract || buildRequirementContract(q),
             middlewareFilename: solution.middlewareFilename,
-            middlewareCode: solution.middlewareCode,
+            middlewareCode: middlewareWarning(solution.middlewareCode, jsonData),
           });
         } catch (err) {
           if (AI_ENABLED) {
             console.warn(`[Q${q.id}] AI codegen failed: ${err.message}`);
             throw new Error(`Q${q.id} controller generation failed: ${err.message}`);
           }
-          console.warn(`[Q${q.id}] No template for this question (no-AI mode)`);
-          code = `// Q${q.id} ${q.method} ${q.url}\n// Tool has no template for this kind of question - write it yourself.`;
+          const why = explainNoTemplate(q, jsonData);
+          console.warn(`[Q${q.id}] No template for this question (no-AI mode):\n  - ${why.join("\n  - ")}`);
+          code = `// Q${q.id} ${q.method} ${q.url}\n// Tool chưa có mẫu cho dạng câu này - bạn tự viết (write it yourself).\n// Lý do:\n${why.map(x => "//  - " + x).join("\n")}`;
         }
       }
 

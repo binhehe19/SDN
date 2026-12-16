@@ -140,7 +140,7 @@ function parseJsonAt(text, start) {
 }
 function successSample(q) {
   const raw = q.rawQuestion || "";
-  const m = raw.match(/\b(200|201)\s*\((?:OK|Created)\)/i);
+  const m = raw.match(/\b(200|201)\s*\((?:OK|Created)\)/i) || raw.match(/\b(200|201)\s+(?:OK|Created)\b/i);
   if (!m) return null;
   const at = raw.slice(m.index).search(/[[{]/);
   if (at < 0) return null;
@@ -2322,11 +2322,262 @@ function createWithSavedEmbeds(q, contract, data) {
   return solution(q, contract, camel(col.name).toLowerCase(), `create${col.model}`, lines, "fa-create-with-saved-embeds");
 }
 
+// ═══ Hotel-style (đề tự ôn): query list with fields from a referenced collection,
+//     parent -> child through a bridge collection, report with no collection in the URL,
+//     create with a date range (nights, price from the referenced doc, overlap, blocked state) ═══
+
+// "Sort the result by price in ascending order" -> { price: 1 }
+function sortRule(q) {
+  const m = rules(q).match(/sort(?:ed)?\s+(?:the\s+result\s+|them\s+)?by\s+(\w+)\s*(?:in\s+)?(asc|desc)?\w*/i);
+  return m ? { field: m[1], dir: /^desc/i.test(m[2] || "") ? -1 : 1 } : null;
+}
+
+// "must be one of: A, B, C" -> ["A","B","C"]
+function oneOfValues(q) {
+  const m = rules(q).match(/one\s+of\s*:?\s*([A-Za-z0-9_]+(?:\s*,\s*[A-Za-z0-9_]+)+)/i);
+  return m ? m[1].split(/\s*,\s*/) : null;
+}
+
+// "Invalid hotelId: 123" / "Hotel with id = 66a1... not found" -> template literal with ${param}
+function paramMessage(message, param) {
+  if (!message) return null;
+  let m = message.replace(new RegExp(`^(Invalid\\s+${param}\\s*:\\s*).+$`, "i"), "$1\u0000")
+    .replace(/\b[0-9a-f]{24}\b/i, "\u0000");
+  if (!m.includes("\u0000")) return js(message);
+  return "`" + m.replace(/[`\\]/g, x => "\\" + x).replace(/\$\{/g, "\\${").replace(/\u0000/g, "${" + param + "}") + "`";
+}
+
+// one output key -> expression, looking in the doc itself, then in its populated references
+function keyExpr(key, col, refs, d) {
+  if (/^_?id$/i.test(key)) return `${d}._id`;
+  const own = matchField(key, col.fields);
+  if (own) return `${d}.${own}`;
+  for (const r of refs) {
+    const f = keyOnCol(key, r.target) || (lc(key).startsWith(lc(singular(r.target.name))) ? matchField(key.slice(singular(r.target.name).length).replace(/^./, c => c.toLowerCase()), r.target.fields) : null);
+    if (f) return { ref: r, field: f, expr: `${d}.${r.field}?.${f}` };
+  }
+  return null;
+}
+
+// GET /rooms?type=X - allowed values, populate the field taken from another collection, sort
+function queryListWithRef(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 1 || contract.query.length !== 1) return null;
+  const col = colForSegment(data, p[0]);
+  const field = contract.query[0];
+  const sample = successSample(q);
+  if (!col || !col.fields.includes(field) || !sample || !Array.isArray(sample.json) || !sample.json[0]) return null;
+  const values = oneOfValues(q) || [...new Set(col.docs.map(x => x[field]).filter(v => typeof v === "string"))];
+  const refs = refFields(data, col);
+  const d = docVar(col.name), props = [], populate = new Map();
+  for (const k of Object.keys(sample.json[0])) {
+    const e = keyExpr(k, col, refs, d);
+    if (!e) return null;
+    if (typeof e === "string") props.push(`${k}: ${e}`);
+    else { props.push(`${k}: ${e.expr}`); populate.set(e.ref.field, [...(populate.get(e.ref.field) || []), e.field]); }
+  }
+  if (!populate.size) return null;          // plain lists stay with enumQueryList
+  const e = pickError(errors(q), 400, new RegExp(`Invalid\\s+${field}`, "i"));
+  const sort = sortRule(q);
+  const lines = [`      const { ${field} } = req.query;`,
+    `      const allowed = ${js(values)};`,
+    ...guard(`!${field} || !allowed.includes(${field})`, 400, paramMessage(e?.message || `Invalid ${field}: x`, field)), "",
+    `      const ${d}List = await db.${col.model}.find({ ${field} })`,
+    ...[...populate].map(([f, sel]) => `        .populate("${f}", "${sel.join(" ")}")`),
+    sort ? `        .sort({ ${sort.field}: ${sort.dir} })` : "",
+    `        .lean();`, "",
+    `      const result = ${d}List.map((${d}) => (${objectLiteral(props, "      ")}));`, "",
+    `      return res.status(200).json(result);`].filter(x => x !== "");
+  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}s`, lines, "fa-query-list-with-ref");
+}
+
+// GET /hotels/:hotelId/bookings where bookings reach hotels through rooms (bookings.roomId -> rooms.hotelId)
+function bridgeChildList(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 3 || !/^:\w+$/.test(p[1])) return null;
+  const parent = colForSegment(data, p[0]), child = colForSegment(data, p[2]);
+  if (!parent || !child) return null;
+  const childRefs = refFields(data, child);
+  if (childRefs.some(r => r.target === parent)) return null;               // direct link: other templates
+  const bridgeRef = childRefs.find(r => refFields(data, r.target).some(x => x.target === parent));
+  if (!bridgeRef) return null;
+  const bridge = bridgeRef.target;
+  const bridgeToParent = refFields(data, bridge).find(x => x.target === parent);
+  const sample = successSample(q);
+  if (!sample || Array.isArray(sample.json)) return null;
+  const pid = p[1].slice(1), pv = docVar(parent.name), cv = docVar(child.name);
+  const errs = errors(q);
+  const e400 = pickError(errs, 400, /invalid/i), e404 = pickError(errs, 404, /not\s+found/i);
+  const listKey = Object.keys(sample.json).find(k => Array.isArray(sample.json[k]));
+  if (!listKey || !sample.json[listKey][0]) return null;
+  const excl = rules(q).match(/status\s+(\w+)\s+(?:are|is)\s+not\s+included|exclud\w*\s+(?:\w+\s+)*?status\s+(\w+)/i);
+  const exclude = excl && (excl[1] || excl[2]);
+  const sort = sortRule(q);
+  const populate = new Map(), itemProps = [];
+  for (const k of Object.keys(sample.json[listKey][0])) {
+    const ex = keyExpr(k, child, childRefs, "item");
+    if (!ex) return null;
+    if (typeof ex === "string") itemProps.push(`${k}: ${ex}`);
+    else { itemProps.push(`${k}: ${ex.expr}`); populate.set(ex.ref.field, [...(populate.get(ex.ref.field) || []), ex.field]); }
+  }
+  const outer = [];
+  for (const k of Object.keys(sample.json)) {
+    if (k === listKey) outer.push(`${k}: list.map((item) => (${objectLiteral(itemProps, "        ")}))`);
+    else if (/^(total|count)/i.test(k)) outer.push(`${k}: list.length`);
+    else { const f = keyOnCol(k, parent); if (!f) return null; outer.push(`${k}: ${pv}.${f}`); }
+  }
+  const lines = [`      const { ${pid} } = req.params;`, "",
+    ...guard(`!mongoose.Types.ObjectId.isValid(${pid})`, 400, paramMessage(e400?.message || `Invalid ${pid}: x`, pid)), "",
+    `      const ${pv} = await db.${parent.model}.findById(${pid}).lean();`,
+    ...guard(`!${pv}`, 404, paramMessage(e404?.message || `${parent.model} not found`, pid)), "",
+    `      // ${child.name} link to ${parent.name} through ${bridge.name}: ${child.name}.${bridgeRef.field} -> ${bridge.name}.${bridgeToParent.field}`,
+    `      const ${docVar(bridge.name)}Ids = await db.${bridge.model}.find({ ${bridgeToParent.field}: ${pid} }).distinct("_id");`, "",
+    `      const list = await db.${child.model}.find({ ${bridgeRef.field}: { $in: ${docVar(bridge.name)}Ids }${exclude ? `, status: { $ne: ${js(exclude)} }` : ""} })`,
+    ...[...populate].map(([f, sel]) => `        .populate("${f}", "${sel.join(" ")}")`),
+    sort ? `        .sort({ ${sort.field}: ${sort.dir} })` : "",
+    `        .lean();`, "",
+    `      return res.status(200).json(${objectLiteral(outer, "      ")});`].filter(x => x !== "");
+  return solution(q, contract, camel(parent.name).toLowerCase(), `get${cap(p[2])}Of${parent.model}`, lines, "fa-bridge-child-list");
+}
+
+// shortest chain of references from one collection to another (booking -> room -> hotel)
+function refPath(data, from, to, depth = 3) {
+  if (from === to) return [];
+  if (!depth) return null;
+  for (const r of refFields(data, from)) {
+    if (r.many) continue;
+    const rest = refPath(data, r.target, to, depth - 1);
+    if (rest) return [r, ...rest];
+  }
+  return null;
+}
+
+// GET /reports/... : "Only <col> with status X", "Group by <target>", "<a> is the sum of <f>", "<b> is the number of ..."
+function chainGroupReport(q, contract, data) {
+  if (contract.method !== "GET" || contract.params.length) return null;
+  const r = rules(q);
+  const gm = r.match(/group\s+(?:\w+\s+)?by\s+(\w+)/i);
+  const sample = successSample(q);
+  if (!gm || !sample || !Array.isArray(sample.json) || !sample.json[0]) return null;
+  if (parts(contract.endpoint).some(seg => colForSegment(data, seg))) return null;   // URL names a collection: other templates
+  const target = colForSegment(data, gm[1]);
+  const sm = r.match(/only\s+(\w+)\s+with\s+status\s+"?(\w+)"?/i);
+  const keys = Object.keys(sample.json[0]);
+  const sumM = [...r.matchAll(/(\w+)\s+is\s+the\s+(?:sum|total)\s+of\s+(\w+)/gi)];
+  // source: the collection named in "Only X with status", else the one holding the summed field
+  const src = (sm && colForSegment(data, sm[1])) || Object.values(data.cols).find(c => sumM.some(m => c.fields.includes(m[2])));
+  if (!target || !src || src === target) return null;
+  const chain = refPath(data, src, target);
+  if (!chain || !chain.length) return null;
+  const group = {}, project = { _id: 0 };
+  for (const k of keys) {
+    const s = sumM.find(m => m[1] === k);
+    if (s && src.fields.includes(s[2])) { group[k] = `{ $sum: "$${s[2]}" }`; project[k] = 1; continue; }
+    if (new RegExp(`${k}\\s+is\\s+the\\s+number\\s+of`, "i").test(r) || /^(count|total|number)/i.test(k) || lc(k).includes(lc(singular(src.name)))) {
+      group[k] = `{ $sum: 1 }`; project[k] = 1; continue;
+    }
+    const tf = keyOnCol(k, target);
+    if (!tf) return null;
+    project[k] = `"$target.${tf}"`;
+  }
+  const lines = [`      const result = await db.${src.model}.aggregate([`];
+  if (sm) lines.push(`        { $match: { status: ${js(sm[2])} } },`);
+  // walk the references: ${src.name} -> ... -> ${target.name}
+  let path = "";
+  chain.slice(0, -1).forEach((ref, i) => {
+    const as = `hop${i}`;
+    lines.push(`        { $lookup: { from: db.${ref.target.model}.collection.name, localField: "${path}${ref.field}", foreignField: "_id", as: "${as}" } },`,
+      `        { $unwind: "$${as}" },`);
+    path = `${as}.`;
+  });
+  const last = chain[chain.length - 1];
+  const sortKey = keys.find(k => new RegExp(`sort\\w*\\s+(?:\\w+\\s+)*?by\\s+${k}`, "i").test(r)) || keys.find(k => /\$sum: "\$/.test(group[k] || ""));
+  const dir = /desc/i.test(r.match(new RegExp(`by\\s+${sortKey}[^\\n]*`, "i"))?.[0] || "desc") ? -1 : 1;
+  const fmt = o => `{ ${Object.entries(o).map(([k, v]) => `${k}: ${v}`).join(", ")} }`;
+  lines.push(`        { $group: { _id: "$${path}${last.field}", ${Object.entries(group).map(([k, v]) => `${k}: ${v}`).join(", ")} } },`,
+    `        { $lookup: { from: db.${target.model}.collection.name, localField: "_id", foreignField: "_id", as: "target" } },`,
+    `        { $unwind: "$target" },`,
+    `        { $project: ${fmt(project)} },`,
+    sortKey ? `        { $sort: { ${sortKey}: ${dir} } },` : "",
+    `      ]);`, "", `      return res.status(200).json(result);`);
+  const name = (parts(contract.endpoint).pop() || "report").replace(/-(\w)/g, (x, c) => c.toUpperCase());
+  return solution(q, contract, "report", `get${cap(name)}Report`, lines.filter(Boolean), "fa-chain-group-report");
+}
+
+// POST create with a date range: required fields, end after start, ref must exist, blocked state,
+// overlap with existing (not cancelled), count of days, total = days x ref price, owner from access key
+function createWithDateRange(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "POST" || p.length !== 1) return null;
+  const col = colForSegment(data, p[0]);
+  const r = rules(q);
+  const after = r.match(/(\w+)\s+(?:is\s+not|must\s+be)\s+after\s+(\w+)/i);
+  if (!col || !after) return null;
+  const [, endF, startF] = after;
+  if (!col.fields.includes(endF) || !col.fields.includes(startF)) return null;
+  const errs = errors(q);
+  const eReq = pickError(errs, 400, /required/i);
+  const eAfter = pickError(errs, 400, /after/i);
+  const eNF = pickError(errs, 404, /not\s+found/i);
+  const eOverlap = pickError(errs, 409, /already|overlap|booked/i);
+  const eState = errs.find(e => e.status === 409 && e !== eOverlap);
+  if (!eReq || !eAfter) return null;
+  const required = eReq.message.replace(/\s+(?:are\s+|is\s+)?required.*$/i, "").split(/\s*,\s*|\s+and\s+/).map(x => matchField(x.trim(), col.fields)).filter(Boolean);
+  const refs = refFields(data, col);
+  const ref = refs.find(x => required.includes(x.field));
+  if (!ref) return null;
+  const t = docVar(ref.target.name), v = docVar(col.name);
+  const lines = [`      const { ${required.join(", ")} } = req.body;`, "",
+    ...guard(required.map(f => `!${f}`).join(" || "), 400, js(eReq.message)), "",
+    `      const start = new Date(${startF});`, `      const end = new Date(${endF});`,
+    ...guard(`!(end > start)`, 400, js(eAfter.message)), "",
+    `      const ${t} = mongoose.Types.ObjectId.isValid(${ref.field}) ? await db.${ref.target.model}.findById(${ref.field}).lean() : null;`,
+    ...guard(`!${t}`, 404, js(eNF?.message || `${ref.target.model} not found`)), ""];
+  const state = r.match(/status\s+is\s+"?([A-Z_]{3,})"?/);
+  if (state && eState) lines.push(...guard(`${t}.status === ${js(state[1])}`, eState.status, js(eState.message)), "");
+  const notM = r.match(/\(not\s+"?([A-Z_]+)"?\)/i) || r.match(/not\s+"?(CANCEL\w*)"?/i);
+  if (eOverlap) lines.push(
+    `      // overlap: existing.${startF} < new ${endF} AND existing.${endF} > new ${startF} (compared in JS: dates may be strings after import)`,
+    `      const sameList = await db.${col.model}.find({ ${ref.field}${notM ? `, status: { $ne: ${js(notM[1])} }` : ""} }).lean();`,
+    `      const overlap = sameList.some((item) => new Date(item.${startF}) < end && new Date(item.${endF}) > start);`,
+    ...guard(`overlap`, eOverlap.status, js(eOverlap.message)), "");
+  // "totalPrice = nights x room price"
+  const calc = r.match(/(\w+)\s*=\s*(\w+)\s*[x×*]\s*(?:\w+\s+)?(\w+)/i);
+  const daysF = calc && col.fields.includes(calc[2]) ? calc[2] : col.fields.find(f => /nights|days/i.test(f));
+  const doc = {};
+  for (const f of required) doc[f] = f === startF ? "start" : f === endF ? "end" : f;
+  if (daysF) { lines.push(`      const ${daysF} = Math.round((end - start) / (24 * 60 * 60 * 1000));`); doc[daysF] = daysF; }
+  if (calc && col.fields.includes(calc[1]) && ref.target.fields.includes(calc[3])) doc[calc[1]] = `${calc[2] === daysF ? daysF : calc[2]} * ${t}.${calc[3]}`;
+  // owner = the user of the access key: the ref field pointing to the collection with access_key
+  const owner = refs.find(x => x !== ref && x.target.fields.includes("access_key"));
+  if (owner) doc[owner.field] = "req.accessUser._id";
+  const st = r.match(/status\s*=\s*"(\w+)"/);
+  if (st && col.fields.includes("status")) doc.status = js(st[1]);
+  lines.push(`      const ${v} = await db.${col.model}.create(${objectLiteral(Object.entries(doc).map(([k, e]) => k === e ? k : `${k}: ${e}`), "      ")});`, "");
+  const sample = successSample(q);
+  const outExpr = obj => objectLiteral(Object.keys(obj).map(k => {
+    if (/^_?id$/i.test(k)) return `${k}: ${v}._id`;
+    const own = matchField(k, col.fields);
+    if (own) return `${k}: ${v}.${own}`;
+    const tf = keyOnCol(k, ref.target);
+    return tf ? `${k}: ${t}.${tf}` : null;
+  }).filter(Boolean), "        ");
+  let body = v;
+  if (sample && !Array.isArray(sample.json)) {
+    const props = Object.entries(sample.json).map(([k, val]) =>
+      val && typeof val === "object" && !Array.isArray(val) ? `${k}: ${outExpr(val)}` : typeof val === "string" && !/^_?id$/i.test(k) && !col.fields.includes(k) ? `${k}: ${js(val)}` : `${k}: ${v}.${matchField(k, col.fields) || "_id"}`);
+    body = objectLiteral(props, "      ");
+  }
+  lines.push(`      return res.status(${sample?.status || 201}).json(${body});`);
+  return solution(q, contract, camel(col.name).toLowerCase(), `create${col.model}`, lines, "fa-create-with-date-range");
+}
+
 function generateExtraSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
   const viaShape = outputShapeRead(q, contract, sampleJsons);
   if (viaShape) return viaShape;
-  for (const gen of [queryListFilter, groupByQuery, childSummary, entryStatusPatch, bulkAddToArray, bulkChildStatus,
+  for (const gen of [queryListWithRef, bridgeChildList, chainGroupReport,
+    queryListFilter, groupByQuery, childSummary, entryStatusPatch, bulkAddToArray, bulkChildStatus,
     refArrayOfParent,
     listByRefParam, ownerSummary, listWithRefArray,
     ownerOrders, itemSalesReport, updateOrderItems,
@@ -2349,7 +2600,7 @@ const withData = fn => (q, contract, sampleJsons) => fn(q, contract, buildData(s
 // shapes that must run before the original CRUD generator (it would answer them with a plain save/find)
 function preCrudSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
-  for (const gen of [createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
+  for (const gen of [queryListWithRef, bridgeChildList, chainGroupReport, createWithDateRange, createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
     createWithTotal, createWithLinks, bookSeats, createWithStock, createOrderWithStock, updateOrderItems, itemSalesReport]) {
     try {
       const out = gen(q, contract, data);
