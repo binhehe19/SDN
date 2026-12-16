@@ -1929,7 +1929,8 @@ app.post("/api/codegen", async (req, res) => {
       routes.push({ questionId: q.id, method: q.method, url: q.url, description: q.description, code });
     }
 
-    res.json({ models, modelsIndex, controllers, routes });
+    const layout = detectLayout(examJson.questions);
+    res.json({ models, modelsIndex, controllers, routes, layout, inlineRouteFile: layout === "inline" ? buildInlineRouteFile(controllers, routes) : null });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2063,7 +2064,8 @@ app.post("/api/pipeline", async (req, res) => {
 
     // Step 6: Return everything
     console.log("[DONE] Pipeline complete");
-    res.json({ ocrText: combinedText, examJson, models, modelsIndex, controllers, routes, fallback: usedFallback });
+    const layout = detectLayout(examJson.questions);
+    res.json({ ocrText: combinedText, examJson, models, modelsIndex, controllers, routes, fallback: usedFallback, layout, inlineRouteFile: layout === "inline" ? buildInlineRouteFile(controllers, routes) : null });
   } catch (err) {
     res.status(500).json({ error: err.message, step: "pipeline" });
   }
@@ -2083,11 +2085,80 @@ app.post("/api/fix-code", async (req, res) => {
   }
 });
 
+
+// ─── Output layout (added) ───
+// "inline": template-pe-sdn302 (no JWT) - every handler is written inside routes/api.route.js.
+// "mvc-jwt": template-pe-sdn302-mvc-jwt - controllers/ + routes/ + middlewares/ (the tool's usual output).
+function detectLayout(questions) {
+  const text = (questions || []).map(q => `${q.url || ""}\n${q.rawQuestion || ""}`).join("\n");
+  return /\bjwt\b|jsonwebtoken|bearer|\btoken\b|\/login\b|\/register\b/i.test(text) ? "mvc-jwt" : "inline";
+}
+
+// controller (module.exports = { handler: async (req, res, next) => { try { ... } catch ... } }) -> body + helpers
+function splitController(code) {
+  const src = stripMarkdownFences(String(code || ""));
+  const exp = src.indexOf("module.exports");
+  const head = exp < 0 ? "" : src.slice(0, exp);
+  const helpers = head.split("\n").filter(l => !/require\(\s*["'](?:mongoose|\.\.\/models)["']\s*\)/.test(l)).join("\n").trim();
+  const tryAt = src.indexOf("try {", exp);
+  const catchAt = src.lastIndexOf("} catch (error)");
+  if (tryAt < 0 || catchAt < tryAt) return null;
+  return { helpers, body: src.slice(tryAt + 5, catchAt).replace(/^\n/, "").replace(/\s+$/, "") };
+}
+
+// one question -> "ApiRouter.get(path, [middlewares,] async (req, res, next) => { ... })" in the template style
+function inlineRoute(route, controller) {
+  const code = stripMarkdownFences(String(route.code || ""));
+  const imports = [];
+  for (const m of code.matchAll(/^const\s+(\w+)\s*=\s*require\(["']([^"']+)["']\);?\s*$/gm)) {
+    if (!/controllers\//.test(m[2])) imports.push(m[0].trim().replace(/;?$/, ";"));
+  }
+  const call = code.match(/ApiRouter\.(get|post|put|patch|delete)\(\s*["']([^"']+)["']\s*,([^\n]*)\);/i);
+  const parts = controller && splitController(controller.code);
+  if (!call || !parts) return { imports, helpers: "", code: `// Question ${route.questionId}: ${route.method} ${route.url}\n${code.replace(/^const\s+[^;]+require\([^;]+;\s*$/gm, "").trim()}` };
+  const args = call[3].split(",").map(x => x.trim()).filter(Boolean);
+  const middlewares = args.slice(0, -1);
+  // controller bodies sit at 6 spaces; the template puts them at 8 (inside try)
+  const body = parts.body.split("\n").map(l => l.replace(/^ {6}/, "        ")).join("\n");
+  const lines = [
+    `// Question ${route.questionId}: ${route.method} ${route.url}`,
+    `ApiRouter.${call[1].toLowerCase()}("${call[2]}", ${middlewares.map(m => m + ", ").join("")}async (req, res, next) => {`,
+    `    try {`, body,
+    `    } catch (error) {`,
+    `        res.status(500).json({`,
+    `            error: {`, `                status: 500,`, `                message: error.message`, `            }`, `        });`,
+    `    }`, `});`];
+  return { imports, helpers: parts.helpers, code: lines.join("\n") };
+}
+
+// full routes/api.route.js for the no-JWT template
+function buildInlineRouteFile(controllers, routes) {
+  const imports = new Set(), helpers = new Set(), blocks = [];
+  for (const r of routes || []) {
+    const c = (controllers || []).find(x => x.questionId === r.questionId);
+    const one = inlineRoute(r, c);
+    one.imports.forEach(i => imports.add(i));
+    if (one.helpers) helpers.add(one.helpers);
+    blocks.push(one.code);
+    r.inlineCode = one.code;   // shown in the Q<n> tab
+  }
+  return [
+    'const express = require("express");',
+    'const mongoose = require("mongoose");',
+    'const db = require("../models");',
+    ...imports, "",
+    "const ApiRouter = express.Router();", "",
+    ...[...helpers].flatMap(h => [h, ""]),
+    blocks.join("\n\n"), "",
+    "module.exports = ApiRouter;", ""].join("\n");
+}
+
 // ─── POST /api/write-files ───
 app.post("/api/write-files", (req, res) => {
   try {
-    const { models, modelsIndex, controllers, routes } = req.body;
+    const { models, modelsIndex, controllers, routes, layout } = req.body;
     const written = [];
+    const inline = layout === "inline";
 
     const invalidControllers = (controllers || []).filter(c => (c.validationIssues || []).length > 0);
     if (invalidControllers.length) {
@@ -2104,13 +2175,13 @@ app.post("/api/write-files", (req, res) => {
     const middlewaresDir = path.join(RESOURCE_DIR, "middlewares");
     if (!fs.existsSync(modelsDir)) fs.mkdirSync(modelsDir, { recursive: true });
     if (!fs.existsSync(routesDir)) fs.mkdirSync(routesDir, { recursive: true });
-    if (!fs.existsSync(controllersDir)) fs.mkdirSync(controllersDir, { recursive: true });
+    if (!inline && !fs.existsSync(controllersDir)) fs.mkdirSync(controllersDir, { recursive: true });
     if (!fs.existsSync(middlewaresDir)) fs.mkdirSync(middlewaresDir, { recursive: true });
 
     // Merge handlers that target the same controller file. Exam questions
     // commonly add several endpoints to class.controller.js/cinema.controller.js;
     // writing each question separately would overwrite the previous handler.
-    if (controllers && controllers.length) {
+    if (!inline && controllers && controllers.length) {
       const controllerGroups = new Map();
       for (const controller of controllers) {
         const safeName = path.basename(controller.filename || `question-${controller.questionId}.controller.js`);
@@ -2167,8 +2238,18 @@ app.post("/api/write-files", (req, res) => {
       written.push({ file: "models/index.js", status: "updated" });
     }
 
+    // no-JWT template: the whole routes/api.route.js with handlers written inline
+    if (inline && routes && routes.length) {
+      const final = buildInlineRouteFile(controllers, routes);
+      try { new Function(final); } catch (error) {
+        throw new Error(`routes/api.route.js is invalid: ${error.message}`);
+      }
+      fs.writeFileSync(path.join(routesDir, "api.route.js"), final, "utf8");
+      written.push({ file: "routes/api.route.js", status: "created (inline template)" });
+    }
+
     // Append routes to routes/api.route.js
-    if (routes && routes.length) {
+    if (!inline && routes && routes.length) {
       const routeFile = path.join(routesDir, "api.route.js");
       let existing = "";
       if (fs.existsSync(routeFile)) {

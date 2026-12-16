@@ -619,7 +619,8 @@ function renderCode(codeData) {
   if (codeData.controllers && codeData.controllers.length) {
     tabHtmlParts.push('<div class="tab-divider"></div>');
     tabHtmlParts.push('<span class="source-label">ai controllers</span>');
-    for (const c of codeData.controllers) {
+    // no-JWT template: handlers live inside routes/api.route.js, so no controller tabs
+    for (const c of (codeData.layout === "inline" ? [] : codeData.controllers)) {
       const isFirst = tabs.length === 0;
       const status = c.validationStatus || ((c.validationIssues || []).length ? "failed" : "review");
       const suffix = status === "failed" ? "FAIL" : status === "review" ? "REVIEW" : "PASS";
@@ -661,12 +662,15 @@ function renderCode(codeData) {
     });
     let allRoutesCode = [...routeImports].join("\n") + "\n\n" + routeBodies.join("\n\n");
     const isFirst = tabs.length === 0;
-    tabs.push({ label: "All Routes", filename: "routes/api.route.js (AI-generated)", code: allRoutesCode, source: "ai" });
+    const inline = codeData.layout === "inline" && codeData.inlineRouteFile;
+    if (inline) allRoutesCode = codeData.inlineRouteFile;
+    const layoutNote = inline ? "routes/api.route.js - template thường (không JWT, code viết thẳng trong route)" : "routes/api.route.js - template MVC JWT (controllers/ + routes/)";
+    tabs.push({ label: "All Routes", filename: layoutNote, code: allRoutesCode, source: "ai" });
     tabHtmlParts.push(`<div class="tab tab-ai${isFirst ? " active" : ""}" onclick="switchTab(${tabs.length - 1})">All Routes</div>`);
 
     // Individual question routes
     for (const r of codeData.routes) {
-      tabs.push({ label: `Q${r.questionId}`, filename: `${r.method} ${r.url}`, code: r.code, source: "ai" });
+      tabs.push({ label: `Q${r.questionId}`, filename: `${r.method} ${r.url}`, code: (codeData.layout === "inline" && r.inlineCode) || r.code, source: "ai" });
       tabHtmlParts.push(`<div class="tab tab-ai" onclick="switchTab(${tabs.length - 1})">Q${r.questionId}</div>`);
     }
   }
