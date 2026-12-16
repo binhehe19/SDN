@@ -357,7 +357,8 @@ function generateCrudSolution(q, contract, graph) {
 function generateDeterministicSolution(q, contract, sampleJsons) {
   const graph = buildSchemaGraph(sampleJsons);
   // Added: reads whose Output/sample lists nested data go first (they copy the paper's shape exactly).
-  return require("./fa-generators").outputShapeRead(q, contract, sampleJsons) ||
+  return require("./fa-generators").earlySolution(q, contract, sampleJsons) ||
+    require("./fa-generators").outputShapeRead(q, contract, sampleJsons) ||
     generateEmbeddedReferenceRead(q, contract, graph) ||
     generateUnembeddedReferenceRead(q, contract, graph) ||
     // Added: GET whose "Output:" asks for populated/renamed data (SP25). Returns null otherwise,

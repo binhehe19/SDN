@@ -302,10 +302,11 @@ class JsonToSchemaConverter {
     docs.forEach((doc) => {
       const fields = this.analyzeDocument(doc, collectionName);
       for (const [key, fieldDef] of Object.entries(fields)) {
-        if (!mergedFields[key]) {
-          mergedFields[key] = fieldDef;
+        // a null value (manager: null) says nothing about the type and makes the field optional
+        if (!mergedFields[key] || (mergedFields[key].fromNull && doc[key] != null)) {
+          mergedFields[key] = { ...fieldDef, fromNull: doc[key] == null };
         }
-        fieldCounts[key] = (fieldCounts[key] || 0) + 1;
+        if (doc[key] != null) fieldCounts[key] = (fieldCounts[key] || 0) + 1;
 
         if (fieldDef.type === "ArrayOf" && fieldDef.itemType === "String") {
           if (!stringArrayValues[key]) stringArrayValues[key] = new Set();

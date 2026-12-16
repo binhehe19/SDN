@@ -132,7 +132,7 @@ function parseJsonAt(text, start) {
     if (ch === '"') inStr = true;
     else if (ch === "[" || ch === "{") depth++;
     else if (ch === "]" || ch === "}") { depth--; if (depth === 0) {
-      let body = text.slice(start, i + 1).replace(/:\s*(?:\.{3,}|…)/g, ": null").replace(/\.{3,},?/g, "").replace(/,(\s*[}\]])/g, "$1");
+      let body = text.slice(start, i + 1).replace(/^\s*(?:…|\.{2,})[.,…]*\s*$/gm, "").replace(/:\s*(?:\.{3,}|…)/g, ": null").replace(/\.{3,},?/g, "").replace(/,(\s*[}\]])/g, "$1");
       try { return JSON.parse(body); } catch { return null; }
     } }
   }
@@ -2779,11 +2779,427 @@ function ownStatusAction(q, contract, data) {
   return solution(q, contract, camel(col.name).toLowerCase(), `${p[2].replace(/-(\w)/g, (x, c) => c.toUpperCase())}${col.model}`, lines, "fa-own-status-action");
 }
 
+// ═══ SP25 Block 5 (library): GET /books/by-genre?name=, register + login, borrow / return with JWT ═══
+
+// first JSON block after a label ("Response Example", "Request Example"), inside `text` (default: whole question)
+function exampleJson(q, label, text) {
+  const raw = text || q.rawQuestion || "";
+  const m = raw.match(label);
+  if (!m) return null;
+  const at = raw.slice(m.index).search(/[[{]/);
+  return at < 0 ? null : parseJsonAt(raw, m.index + at);
+}
+const responseSample = q => successSample(q)?.json ?? exampleJson(q, /Response\s+Example\s*:?/i);
+const sortAny = q => sortRule(q) || (() => {
+  const m = String(q.rawQuestion || "").match(/sort\s+(?:\w+\s+)?by\s+(\w+)\s+(?:in\s+)?(asc|desc)\w*/i);
+  return m ? { field: m[1], dir: /^desc/i.test(m[2]) ? -1 : 1 } : null;
+})();
+const userCol = data => Object.values(data.cols).find(c => c.fields.some(f => /^password(hash)?$/i.test(f)));
+const JWT_HELPER = `
+// JWT: id of the logged-in user from "Authorization: Bearer <token>" (null if missing / invalid)
+const userIdFromToken = (req) => {
+  const header = req.headers.authorization || "";
+  if (!header.startsWith("Bearer ")) return null;
+  try {
+    return jwt.verify(header.slice(7), process.env.JWT_SECRET).id;
+  } catch (err) {
+    return null;
+  }
+};`;
+const jwtHelpers = `const jwt = require("jsonwebtoken");\n${JWT_HELPER}\n`;
+const tokenGuard = () => [`      const userId = userIdFromToken(req);`, ...guard("!userId", 401, js("Unauthorized: missing or invalid token"))];
+
+// GET /books/by-genre?name=Fantasy : the path names a reference (array or single), the query is its name
+function queryByRefNameSegment(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 2 || !/^by-/i.test(p[1]) || contract.query.length !== 1) return null;
+  const col = colForSegment(data, p[0]);
+  const seg = p[1].slice(3), qp = contract.query[0];
+  const ref = col && refFields(data, col).find(r => lc(singular(r.target.name)) === lc(singular(seg)) || lc(singular(r.field)) === lc(singular(seg)));
+  if (!ref) return null;
+  const nameField = matchField(qp, ref.target.fields) || ref.target.fields.find(f => /^name$/i.test(f));
+  const sample = responseSample(q);
+  const item = Array.isArray(sample) ? sample[0] : null;
+  if (!nameField || !item) return null;
+  const d = docVar(col.name);
+  const t = docVar(ref.target.name) === qp ? docVar(ref.target.name) + "Doc" : docVar(ref.target.name);
+  const keys = Object.keys(item).filter(k => !/^_?id$/.test(k));
+  if (keys.some(k => !col.fields.includes(k))) return null;
+  // populate every reference the sample shows as a document (object / array of objects), only the sample's keys
+  const pops = refFields(data, col).map(r => {
+    const v = Array.isArray(item[r.field]) ? item[r.field][0] : item[r.field];
+    if (!v || typeof v !== "object") return null;
+    const sel = Object.keys(v).filter(k => !/^_?id$/.test(k));
+    return `        .populate("${r.field}", "${sel.join(" ")}")`;
+  }).filter(Boolean);
+  const sort = sortAny(q);
+  const e404 = pickError(errors(q), 404, /./);
+  const lines = [`      const { ${qp} } = req.query;`, "",
+    `      // find the ${singular(ref.target.name)} by its ${nameField} first, then the ${col.name} that contain its _id`,
+    `      const ${t} = ${qp} ? await db.${ref.target.model}.findOne({ ${nameField}: ${qp} }).lean() : null;`,
+    ...(e404 ? guard(`!${t}`, 404, paramMessage(e404.message, qp)) : [`      if (!${t}) {`, `        return res.status(200).json([]);`, `      }`]), "",
+    `      const ${d}List = await db.${col.model}.find({ ${ref.field}: ${t}._id })`,
+    `        .select("${keys.join(" ")}")`,
+    ...pops,
+    sort ? `        .sort({ ${sort.field}: ${sort.dir} })` : "",
+    `        .lean();`, "",
+    `      return res.status(200).json(${d}List);`].filter(x => x !== "");
+  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}sBy${cap(singular(seg))}`, lines, "fa-query-by-ref-name-segment");
+}
+
+// POST /users/register (+ POST /users/login written in the same question)
+function registerLogin(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "POST" || !/register|signup/i.test(p[p.length - 1] || "")) return null;
+  const raw = String(q.rawQuestion || "");
+  const col = colForSegment(data, p[0]) || userCol(data);
+  const pw = col && col.fields.find(f => /^password(hash)?$/i.test(f));
+  if (!pw) return null;
+  const loginAt = raw.search(/\bLogin\b[\s\S]{0,80}?(?:Endpoint|UR[LI])\s*:/i);
+  const regText = loginAt > 0 ? raw.slice(0, loginAt) : raw;
+  const body = exampleJson(q, /Request\s+(?:Example|Body)\s*:?/i, regText);
+  const out = exampleJson(q, /Response\s+Example\s*:?|\b201\b/i, regText);
+  if (!body || typeof body !== "object" || !("password" in body)) return null;
+  const loginField = col.fields.includes("email") ? "email" : col.fields.find(f => /user(name)?|account/i.test(f));
+  if (!loginField || !(loginField in body)) return null;
+  const inFields = Object.keys(body).filter(k => k !== "password" && col.fields.includes(k));
+  // required fields the request does not send: use the value every given document has (e.g. role)
+  const fixed = col.fields.filter(f => !inFields.includes(f) && f !== pw && !/^(_id|__v|createdAt|updatedAt)$/.test(f))
+    .map(f => {
+      const vals = [...new Set(col.docs.map(x => x[f]))];
+      if (vals.some(x => typeof x !== "string")) return null;
+      // a role-like field: the ordinary-user value (student / user / customer / member), else the only value
+      const plain = /role|type/i.test(f) && vals.find(x => /^(user|student|customer|member|guest|patient)$/i.test(x));
+      return plain ? [f, plain] : vals.length === 1 ? [f, vals[0]] : null;
+    })
+    .filter(Boolean);
+  const v = docVar(col.name);
+  const outKeys = out && typeof out === "object" && !Array.isArray(out) ? Object.keys(out) : ["_id", ...inFields];
+  const dup = pickError(errors(q), null, /exist|taken|unique|already/i)?.message || `${cap(loginField)} already exists`;
+  const loginUrl = raw.slice(Math.max(loginAt, 0)).match(/(?:Endpoint|UR[LI])\s*:\s*(?:POST\s+)?(?:https?:\/\/[^\s/]+)?(\/api\/\S*login\S*)/i)?.[1];
+  const expires = raw.match(/expiresIn\s*:?\s*['"]?(\w+)['"]?/i)?.[1] || "1h";
+  const handlers = [`  register: async (req, res, next) => {
+    try {
+      const { ${[...inFields, "password"].join(", ")} } = req.body;
+
+      // ${loginField} must be unique
+      const existing = await db.${col.model}.findOne({ ${loginField} }).lean();
+      if (existing) {
+        return res.status(400).json({ error: ${js(dup)} });
+      }
+
+      const ${pw} = await bcrypt.hash(String(password), 10);
+      const ${v} = await db.${col.model}.create({ ${[...inFields, pw].join(", ")}${fixed.map(([f, val]) => `, ${f}: ${js(val)}`).join("")} });
+
+      return res.status(201).json(${objectLiteral(outKeys.map(k => `${k}: ${v}.${/^_?id$/.test(k) ? "_id" : k}`), "      ")});
+    } catch (error) {
+      next(error);
+    }
+  },`];
+  const routes = [`ApiRouter.post("${contract.routePath}", authController.register);`];
+  if (loginUrl) {
+    handlers.push(`  login: async (req, res, next) => {
+    try {
+      const { ${loginField}, password } = req.body;
+      const ${v} = await db.${col.model}.findOne({ ${loginField} });
+      const ok = ${v} && (await bcrypt.compare(String(password), ${v}.${pw}));
+      if (!ok) {
+        return res.status(401).json({ error: "Invalid ${loginField} or password" });
+      }
+      const token = jwt.sign({ id: ${v}._id }, process.env.JWT_SECRET, { expiresIn: "${expires}" });
+      return res.status(200).json({ token });
+    } catch (error) {
+      next(error);
+    }
+  },`);
+    routes.push(`ApiRouter.post("${loginUrl.replace(/^\/api/, "").split("?")[0]}", authController.login);`);
+  }
+  return {
+    questionId: q.id, controllerFilename: "auth.controller.js", controllerName: "authController", handlerName: "register",
+    controllerCode: `const jwt = require("jsonwebtoken");\nconst bcrypt = require("bcryptjs");\nconst db = require("../models");\n\nmodule.exports = {\n${handlers.join("\n")}\n};`,
+    routeCode: `const authController = require("../controllers/auth.controller");\n\n${routes.join("\n")}`,
+    generator: "fa-register-login",
+  };
+}
+
+// "Reduce availableCopies by 1" / "Increase book.availableCopies by 1" -> { field, delta }
+function stockRule(q) {
+  const m = String(q.rawQuestion || "").match(/\b(reduce|decrease|decrement|increase|increment)\s+(?:the\s+)?(?:\w+(?:'s)?[.\s])?(\w+)\s+by\s+1/i);
+  return m ? { field: m[2], delta: /^(reduce|decrease|decrement)/i.test(m[1]) ? -1 : 1 } : null;
+}
+
+// POST /borrow/borrow (Bearer token) : create a record for the logged-in user, take one unit from the referenced doc
+function jwtCreateWithStock(q, contract, data) {
+  const raw = String(q.rawQuestion || "");
+  if (contract.method !== "POST" || contract.params.length || !/Bearer|JWT/i.test(raw)) return null;
+  const st = stockRule(q);
+  if (!st || st.delta !== -1) return null;
+  const p = parts(contract.endpoint);
+  const col = colForSegment(data, p[0]);
+  const body = exampleJson(q, /Request\s+(?:Example|Body)\s*:?/i);
+  const out = exampleJson(q, /Response\s+Example\s*:?|\b201\b/i);
+  if (!col || !body || !out || Array.isArray(out)) return null;
+  const idKey = Object.keys(body).find(k => /Id$/.test(k) && colForSegment(data, k.replace(/Id$/, "")));
+  const item = idKey && colForSegment(data, idKey.replace(/Id$/, ""));
+  if (!item || !item.fields.includes(st.field)) return null;
+  const users = userCol(data);
+  const iv = docVar(item.name), v = docVar(col.name);
+  const props = [];
+  for (const [k, val] of Object.entries(out)) {
+    if (/^_?id$/.test(k)) continue;
+    if (users && lc(singular(k)) === lc(singular(users.name)) || /^user(Id)?$/i.test(k)) props.push(`${k}: userId`);
+    else if (lc(k + "Id") === lc(idKey) || k === idKey) props.push(`${k}: ${idKey}`);
+    else if (k in body) props.push(`${k}: ${k}`);
+    else if (/date|at$/i.test(k)) props.push(`${k}: new Date()`);
+    else if (typeof val === "boolean" || typeof val === "number") props.push(`${k}: ${js(val)}`);
+    else return null;
+  }
+  const missingInSchema = props.map(x => x.split(":")[0]).filter(k => !col.fields.includes(k));
+  const lines = [...tokenGuard(), "",
+    `      const { ${Object.keys(body).join(", ")} } = req.body;`,
+    ...guard(`!mongoose.Types.ObjectId.isValid(${idKey})`, 400, "`" + `Invalid ${idKey}: \${${idKey}}` + "`"), "",
+    `      const ${iv} = await db.${item.model}.findById(${idKey});`,
+    ...guard(`!${iv}`, 404, js(`${item.model} not found`)),
+    ...guard(`${iv}.${st.field} <= 0`, 400, js(`${item.model} is not available`)), "",
+    `      ${iv}.${st.field} -= 1;`,
+    `      await ${iv}.save();`, "",
+    missingInSchema.length ? `      // ${missingInSchema.join(", ")} is not in the given data: strict:false keeps it (or add it to the model)` : "",
+    `      const ${v} = new db.${col.model}(${objectLiteral(props, "      ")}${missingInSchema.length ? ", null, { strict: false }" : ""});`,
+    `      await ${v}.save();`, "",
+    `      return res.status(201).json(${v});`].filter(x => x !== "");
+  return solution(q, contract, camel(col.name).toLowerCase(), `create${col.model}`, lines, "fa-jwt-create-with-stock", jwtHelpers);
+}
+
+// POST /borrow/return/:id (Bearer token) : the record must belong to the user; mark it, give the unit back
+function jwtReturnWithStock(q, contract, data) {
+  const raw = String(q.rawQuestion || "");
+  if (!/POST|PUT|PATCH/.test(contract.method) || contract.params.length !== 1 || !/Bearer|JWT/i.test(raw)) return null;
+  const st = stockRule(q);
+  if (!st || st.delta !== 1) return null;
+  const col = colForSegment(data, parts(contract.endpoint)[0]);
+  const link = col && refFields(data, col).find(r => r.target.fields.includes(st.field) && !r.many);
+  if (!link) return null;
+  // "Update the borrow record with returned: true and returnDate: new Date()"
+  const upd = raw.match(/with\s+((?:\w+\s*:\s*[^,\n]+?(?:,\s*|\s+and\s+)?)+)\.?\s*\n/i)?.[1] || "";
+  const sets = [...upd.matchAll(/(\w+)\s*:\s*(true|false|new Date\(\)|\d+)/g)].map(m => [m[1], m[2]]);
+  if (!sets.length) return null;
+  const out = exampleJson(q, /Response\s+Example\s*:?|\b200\b/i);
+  const id = contract.params[0], v = docVar(col.name);
+  const owner = /belong/i.test(raw) ? (col.fields.find(f => /^user(Id)?$/i.test(f)) || "user") : null;
+  const flag = sets.find(([, val]) => val === "true");
+  const outProps = out && typeof out === "object" && !Array.isArray(out) ? Object.entries(out).map(([k, val]) =>
+    sets.some(([f]) => f === k) ? `${k}: ${v}.${k}` : `${k}: ${js(val)}`) : null;
+  const lines = [...tokenGuard(), "",
+    `      const { ${id} } = req.params;`,
+    ...guard(`!mongoose.Types.ObjectId.isValid(${id})`, 400, "`" + `Invalid ${id}: \${${id}}` + "`"), "",
+    `      const ${v} = await db.${col.model}.findById(${id}).lean();`,
+    ...guard(`!${v}`, 404, js(`${col.model} record not found`)),
+    ...(owner ? ["", `      // the record must belong to the logged-in user`, ...guard(`String(${v}.${owner}) !== String(userId)`, 403, js(`This ${singular(col.name)} record does not belong to you`))] : []),
+    ...(flag ? guard(`${v}.${flag[0]} === true`, 400, js(`${cap(singular(col.name))} record is already ${flag[0]}`)) : []), "",
+    ...sets.map(([f, val]) => `      ${v}.${f} = ${val};`),
+    `      await db.${col.model}.updateOne({ _id: ${id} }, { $set: { ${sets.map(([f]) => `${f}: ${v}.${f}`).join(", ")} } }, { strict: false });`,
+    `      await db.${link.target.model}.findByIdAndUpdate(${v}.${link.field}, { $inc: { ${st.field}: 1 } });`, "",
+    `      return res.status(200).json(${outProps ? objectLiteral(outProps, "      ") : v});`];
+  return solution(q, contract, camel(col.name).toLowerCase(), `return${col.model}`, lines, "fa-jwt-return-with-stock", jwtHelpers);
+}
+
+// ═══ FA24 (employees): output keys renamed / joined from nested fields, department + its employees,
+//     create a parent with its children in one request (model validation) ═══
+
+// sample after "Example:" (FA24 has no "200 OK" label); the first JSON block after it that is not a request body
+function fa24Sample(q) {
+  const raw = String(q.rawQuestion || "");
+  const res = raw.match(/Response\s*\((?:200|201)[^)]*\)\s*:?/i);
+  if (res) return { status: /201/.test(res[0]) ? 201 : 200, json: exampleJson(q, new RegExp(res[0].replace(/[()]/g, "\\$&"))) };
+  const at = raw.search(/\bExample\s*:/i);
+  if (at < 0 || /Request\s+body/i.test(raw)) return null;
+  const json = exampleJson(q, /\bExample\s*:/i);
+  return json ? { status: 200, json } : null;
+}
+// object field with first/last name parts -> expression of the full name
+function fullNameExpr(col, d) {
+  const first = col.docs[0] || {};
+  for (const f of col.fields) {
+    const v = first[f];
+    if (!v || typeof v !== "object" || Array.isArray(v) || oid(v)) continue;
+    const ks = Object.keys(v);
+    const fn = ks.find(k => /^first/i.test(k)), ln = ks.find(k => /^last/i.test(k)), mn = ks.find(k => /^middle/i.test(k));
+    if (fn && ln) return `[${d}.${f}?.${fn}, ${mn ? `${d}.${f}?.${mn}, ` : ""}${d}.${f}?.${ln}].filter(Boolean).join(" ")`;
+  }
+  return null;
+}
+// one sample key -> expression on document d of col; refs to populate are added to pop (field -> display)
+function exampleKey(key, val, col, data, d, pop) {
+  const first = col.docs[0] || {};
+  if (/^_?id$/i.test(key) || lc(key) === lc(camel(col.name) + "Id")) return `${d}._id`;
+  const ref = refFields(data, col).find(r => lc(r.field) === lc(key) || lc(r.field) === lc(key + "Id"));
+  if (ref && !ref.many && typeof val === "string") { pop.set(ref.field, ref.display); return `${d}.${ref.field}?.${ref.display} ?? ""`; }
+  const direct = col.fields.find(f => f === key);
+  if (direct && !(first[direct] && typeof first[direct] === "object")) return val === "" ? `${d}.${direct} || ""` : `${d}.${direct}`;
+  if (/^(full)?name$/i.test(key)) { const e = fullNameExpr(col, d); if (e) return e; }
+  if (/^dob$/i.test(key)) { const f = col.fields.find(x => /birth/i.test(x)); if (f) return `${d}.${f}`; }
+  // embedded array with renamed keys: dependents [{ name <- fullName, relation }]
+  const arr = col.fields.find(f => f === key && Array.isArray(first[f]));
+  if (arr) {
+    const subs = [...new Set(col.docs.flatMap(x => (x[arr] || []).flatMap(e => e && typeof e === "object" ? Object.keys(e) : [])))];
+    const item = Array.isArray(val) && val[0] && typeof val[0] === "object" ? val[0] : null;
+    if (!item) return `${d}.${arr}`;
+    const props = [];
+    for (const k of Object.keys(item)) {
+      const s = subs.find(x => x === k) || subs.find(x => lc(x).endsWith(lc(k)));
+      if (!s) return null;
+      props.push(`${k}: entry.${s}`);
+    }
+    return `(${d}.${arr} || []).map((entry) => ({ ${props.join(", ")} }))`;
+  }
+  // a key inside an embedded object: email -> account.email
+  for (const f of col.fields) {
+    const v = first[f];
+    if (v && typeof v === "object" && !Array.isArray(v) && !oid(v) && key in v) return `${d}.${f}?.${key}`;
+  }
+  return null;
+}
+
+// GET /employee/list : every document, keys from the Example (renamed / joined / nested / populated)
+function listFromExample(q, contract, data) {
+  if (contract.method !== "GET" || contract.params.length || contract.query.length) return null;
+  const s = fa24Sample(q);
+  if (!s || !Array.isArray(s.json) || !s.json[0] || typeof s.json[0] !== "object") return null;
+  const col = colForSegment(data, parts(contract.endpoint)[0]);
+  if (!col) return null;
+  const d = docVar(col.name), pop = new Map(), props = [];
+  for (const k of Object.keys(s.json[0])) {
+    // value of this key in the first sample item that has a non-empty one (dependents: [] in the first item)
+    const v = (s.json.find(x => x && x[k] != null && !(Array.isArray(x[k]) && !x[k].length)) || s.json[0])[k];
+    const e = exampleKey(k, v, col, data, d, pop);
+    if (!e) return null;
+    props.push(`${k}: ${e}`);
+  }
+  // only papers whose output is reshaped (joined name, nested or renamed fields): plain lists stay with older generators
+  if (!props.some(p => /\.join\(" "\)|\.map\(\(entry\)/.test(p))) return null;
+  const lines = [`      const ${d}List = await db.${col.model}.find()`,
+    ...[...pop].map(([f, sel]) => `        .populate("${f}", "${sel}")`),
+    `        .lean();`, "",
+    `      const result = ${d}List.map((${d}) => (${objectLiteral(props, "      ")}));`, "",
+    `      return res.status(200).json(result);`];
+  return solution(q, contract, camel(col.name).toLowerCase(), `list${col.model}s`, lines, "fa-list-from-example");
+}
+
+// GET /department/:departmentId : { department, manager, employees: [{ id, fullName }] }
+function parentWithChildrenExample(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 2 || !/^:\w+$/.test(p[1])) return null;
+  const parent = colForSegment(data, p[0]);
+  const s = fa24Sample(q);
+  if (!parent || !s || Array.isArray(s.json) || typeof s.json !== "object") return null;
+  const listKey = Object.keys(s.json).find(k => Array.isArray(s.json[k]));
+  const child = listKey && colForSegment(data, listKey);
+  const link = child && refFields(data, child).find(r => r.target === parent && !r.many);
+  if (!link || !s.json[listKey][0]) return null;
+  const id = p[1].slice(1), pv = docVar(parent.name), cv = docVar(child.name);
+  const itemProps = [];
+  for (const [k, v] of Object.entries(s.json[listKey][0])) {
+    const e = exampleKey(k, v, child, data, cv, new Map());
+    if (!e) return null;
+    itemProps.push(`${k}: ${e}`);
+  }
+  const nameOf = fullNameExpr(child, "x");
+  const outer = [], pre = [];
+  let filter = "";
+  for (const k of Object.keys(s.json)) {
+    if (k === listKey) continue;
+    if (lc(singular(k)) === lc(singular(parent.name))) { outer.push(`${k}: ${pv}.${parent.fields.find(f => /name|title/i.test(f)) || "_id"}`); continue; }
+    // "manager": the child field of that name; the person without one is the manager, the others are listed
+    if (child.fields.includes(k) && nameOf) {
+      pre.push(`      // the ${singular(child.name)} without a ${k} is the ${k}; the others are listed under ${listKey}`,
+        `      const head = list.find((x) => !x.${k});`);
+      outer.push(`${k}: head ? ${nameOf.replace(/\bx\b/g, "head")} : ""`);
+      filter = `.filter((x) => x.${k})`;
+      continue;
+    }
+    return null;
+  }
+  outer.push(`${listKey}: list${filter}.map((${cv}) => (${objectLiteral(itemProps, "        ")}))`);
+  const e404 = pickError(errors(q), 404, /./);
+  const lines = [`      const { ${id} } = req.params;`, "",
+    ...guard(`!mongoose.Types.ObjectId.isValid(${id})`, 400, "`" + `Invalid ${id}: \${${id}}` + "`"), "",
+    `      const ${pv} = await db.${parent.model}.findById(${id}).lean();`,
+    ...guard(`!${pv}`, 404, e404 ? paramMessage(e404.message, id) : js(`${parent.model} not found`)), "",
+    `      const list = await db.${child.model}.find({ ${link.field}: ${id} }).lean();`,
+    ...pre, "",
+    `      return res.status(200).json(${objectLiteral(outer, "      ")});`];
+  return solution(q, contract, camel(parent.name).toLowerCase(), `get${parent.model}With${cap(listKey)}`, lines, "fa-parent-with-children-example");
+}
+
+// "employee validation failed: name.middleName: MiddleName is required, gender: other1 is not supported"
+// -> the schema options the model needs (shown as a comment: the tool's models come from the JSON only)
+function validatorHints(q) {
+  const raw = String(q.rawQuestion || "");
+  const out = [];
+  for (const m of raw.matchAll(/(\w+)\s+validation\s+failed:\s*([^"]+)"/gi)) {
+    for (const part of m[2].split(/,\s*(?=[\w.]+:\s)/)) {
+      const [path, msg] = [part.slice(0, part.indexOf(":")).trim(), part.slice(part.indexOf(":") + 1).trim()];
+      let opt;
+      if (/is required$/i.test(msg)) opt = `required: [true, ${js(msg)}]`;
+      else if (/not supported/i.test(msg)) opt = `enum: { values: [/* allowed values from the paper */], message: "{VALUE} is not supported" }`;
+      else if (/valid email/i.test(msg)) opt = `validate: { validator: (v) => /^\\S+@\\S+\\.\\S+$/.test(v), message: (props) => \`\${props.value} is not a valid email\` }`;
+      else if (/strong/i.test(msg)) opt = `validate: { validator: (v) => /^(?=.*[a-z])(?=.*[A-Z])(?=.*[^A-Za-z0-9]).{8,}$/.test(v), message: ${js(msg)} }`;
+      else opt = `validate: { validator: (v) => true /* rule from the paper */, message: ${js(msg)} }`;
+      out.push(`      //   ${m[1]}.${path}: { ${opt} }`);
+    }
+  }
+  const dup = raw.match(/E11000[^"]*?index:\s*(\w+?)_1/);
+  if (dup) out.push(`      //   ${dup[1]}: { unique: true }   (duplicate value -> E11000 error)`);
+  return out.length ? [`      // Model validation (put these options in the models - the 500 errors come from them):`, ...out, ""] : [];
+}
+
+// POST /department/create : save the parent, then each child with the parent's _id
+function createParentWithChildren(q, contract, data) {
+  if (contract.method !== "POST" || contract.params.length) return null;
+  const parent = colForSegment(data, parts(contract.endpoint)[0]);
+  const body = exampleJson(q, /Request\s+body[^:\n]*:?/i);
+  const s = fa24Sample(q);
+  if (!parent || !body || !s || !s.json || Array.isArray(s.json)) return null;
+  const listKey = Object.keys(body).find(k => Array.isArray(body[k]));
+  const child = listKey && colForSegment(data, listKey);
+  const link = child && refFields(data, child).find(r => r.target === parent && !r.many);
+  if (!link) return null;
+  const pv = docVar(parent.name), cv = docVar(child.name);
+  const nameOf = fullNameExpr(child, "x");
+  const build = (obj) => objectLiteral(Object.entries(obj).map(([k, v]) => {
+    if (v && typeof v === "object" && !Array.isArray(v)) return `${k}: ${build(v)}`;
+    if (Array.isArray(v)) {
+      const it = v[0] && typeof v[0] === "object" ? v[0] : {};
+      const props = Object.keys(it).map(x => /name/i.test(x) && nameOf ? `${x}: ${nameOf}` : `${x}: x.${x}`);
+      return `${k}: ${listKey}Created.map((x) => ({ ${props.join(", ")} }))`;
+    }
+    if (lc(k) === lc(camel(parent.name) + "Id")) return `${k}: ${pv}._id`;
+    const m = k.match(new RegExp(`^${camel(parent.name)}(\\w+)$`, "i"));
+    if (m && parent.fields.find(f => lc(f) === lc(m[1]))) return `${k}: ${pv}.${parent.fields.find(f => lc(f) === lc(m[1]))}`;
+    if (parent.fields.includes(k)) return `${k}: ${pv}.${k}`;
+    return `${k}: ${js(v)}`;
+  }), "      ");
+  const lines = [...validatorHints(q),
+    `      const { ${listKey}, ...${pv}Data } = req.body;`, "",
+    `      // save() runs the model validation; a failure goes to catch -> 500 { error: { status, message } }`,
+    `      const ${pv} = new db.${parent.model}(${pv}Data);`,
+    `      await ${pv}.save();`, "",
+    `      const ${listKey}Created = [];`,
+    `      for (const item of ${listKey} || []) {`,
+    `        const ${cv} = new db.${child.model}({ ...item, ${link.field}: ${pv}._id });`,
+    `        await ${cv}.save();`,
+    `        ${listKey}Created.push(${cv});`,
+    `      }`, "",
+    `      return res.status(${s.status || 201}).json(${build(s.json)});`];
+  return solution(q, contract, camel(parent.name).toLowerCase(), `create${parent.model}With${cap(listKey)}`, lines, "fa-create-parent-with-children");
+}
+
 function generateExtraSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
   const viaShape = outputShapeRead(q, contract, sampleJsons);
   if (viaShape) return viaShape;
-  for (const gen of [queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction,
+  for (const gen of [queryByRefNameSegment, registerLogin, jwtCreateWithStock, jwtReturnWithStock,
+    queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction,
     queryListWithRef, bridgeChildList, chainGroupReport,
     queryListFilter, groupByQuery, childSummary, entryStatusPatch, bulkAddToArray, bulkChildStatus,
     refArrayOfParent,
@@ -2808,13 +3224,24 @@ const withData = fn => (q, contract, sampleJsons) => fn(q, contract, buildData(s
 // shapes that must run before the original CRUD generator (it would answer them with a plain save/find)
 function preCrudSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
-  for (const gen of [queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction, queryListWithRef, bridgeChildList, chainGroupReport, createWithDateRange, createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
+  for (const gen of [queryByRefNameSegment, jwtCreateWithStock, jwtReturnWithStock, queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction, queryListWithRef, bridgeChildList, chainGroupReport, createWithDateRange, createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
     createWithTotal, createWithLinks, bookSeats, createWithStock, createOrderWithStock, updateOrderItems, itemSalesReport]) {
     try {
       const out = gen(q, contract, data);
       if (out) return out;
-    } catch (error) { /* try the next shape */ }
+    } catch (error) { if (process.env.FA_DEBUG) console.warn(`[fa-generators] ${gen.name}: ${error.message}`); }
   }
   return null;
 }
-module.exports = { generateExtraSolution, outputShapeRead, preCrudSolution };
+// FA24 shapes (Example without a 200 label): before every other generator, strictly gated
+function earlySolution(q, contract, sampleJsons) {
+  const data = buildData(sampleJsons);
+  for (const gen of [listFromExample, parentWithChildrenExample, createParentWithChildren]) {
+    try {
+      const out = gen(q, contract, data);
+      if (out) return out;
+    } catch (error) { if (process.env.FA_DEBUG) console.warn(`[fa-generators] ${gen.name}: ${error.message}`); }
+  }
+  return null;
+}
+module.exports = { generateExtraSolution, outputShapeRead, preCrudSolution, earlySolution };

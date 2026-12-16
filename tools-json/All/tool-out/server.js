@@ -74,7 +74,12 @@ function extractRequestLine(text) {
       // Added: papers without the /api prefix ("GET: http://localhost:9999/tutorials").
       // The route is generated under /api; mount the router at "/" in that project.
       const bare = normalized.match(/\b(GET|POST|PUT|PATCH|DELETE)\s*:?\s+https?:\/\/[^\s/]+(\/[^\s"'<>]*)/i);
-      if (!bare) return null;
+      if (!bare) {
+        // "URI: http://localhost:9999/employee/list" + "Method: GET" (no /api prefix, FA24)
+        const bareUrl = normalized.match(/\bUR[LI]\s*:\s*https?:\/\/[^\s/]+(\/[^\s"'<>]*)/i);
+        if (!bareUrl || !method) return null;
+        return { method: method[1].toUpperCase(), url: "/api" + bareUrl[1].replace(/[),.;]+$/, "").replace(/\{(\w+)\}/g, ":$1") };
+      }
       return { method: bare[1].toUpperCase(), url: "/api" + bare[2].replace(/[),.;]+$/, "").replace(/\{(\w+)\}/g, ":$1") };
     }
     return { method: method[1].toUpperCase(), url: url[1].replace(/[),.;]+$/, "").replace(/\{(\w+)\}/g, ":$1") };
