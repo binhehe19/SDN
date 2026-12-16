@@ -2572,11 +2572,219 @@ function createWithDateRange(q, contract, data) {
   return solution(q, contract, camel(col.name).toLowerCase(), `create${col.model}`, lines, "fa-create-with-date-range");
 }
 
+// ═══ Clinic-style (đề tự ôn 2): filter by the NAME of a referenced doc, child list with two-level populate,
+//     monthly report with per-status counts, PUT action on own document (access key owner) ═══
+
+// key -> expression through one or two references (appointment.doctorId.departmentId.name)
+function deepKeyExpr(key, col, data, d) {
+  const one = keyExpr(key, col, refFields(data, col), d);
+  if (one) return one;
+  for (const r of refFields(data, col)) {
+    if (r.many) continue;
+    for (const r2 of refFields(data, r.target)) {
+      if (r2.many) continue;
+      const f = keyOnCol(key, r2.target);
+      if (f) return { ref: r, ref2: r2, field: f, expr: `${d}.${r.field}?.${r2.field}?.${f}` };
+    }
+  }
+  return null;
+}
+
+// populate list from resolved keys: Map(field -> { select:Set, nested: Map(field2 -> Set) })
+function addPopulate(map, e) {
+  if (!map.has(e.ref.field)) map.set(e.ref.field, { select: new Set(), nested: new Map() });
+  const p = map.get(e.ref.field);
+  if (e.ref2) {
+    p.select.add(e.ref2.field);
+    if (!p.nested.has(e.ref2.field)) p.nested.set(e.ref2.field, new Set());
+    p.nested.get(e.ref2.field).add(e.field);
+  } else p.select.add(e.field);
+}
+function populateLines(map, indent = "        ") {
+  return [...map].map(([f, p]) => p.nested.size
+    ? `${indent}.populate({ path: "${f}", select: "${[...p.select].join(" ")}", populate: [${[...p.nested].map(([f2, s]) => `{ path: "${f2}", select: "${[...s].join(" ")}" }`).join(", ")}] })`
+    : `${indent}.populate("${f}", "${[...p.select].join(" ")}")`);
+}
+
+// GET /doctors?department=Pediatrics : the query is the name of a referenced document
+function queryByRefName(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 1 || contract.query.length !== 1) return null;
+  const col = colForSegment(data, p[0]);
+  const qp = contract.query[0];
+  if (!col || col.fields.includes(qp)) return null;
+  const ref = refFields(data, col).find(r => !r.many && (lc(r.field) === lc(qp + "Id") || lc(singular(r.target.name)) === lc(singular(qp))));
+  const sample = successSample(q);
+  if (!ref || !sample || !Array.isArray(sample.json) || !sample.json[0]) return null;
+  const nameField = ref.target.fields.find(f => /^name$/i.test(f)) || ref.display;
+  const errs = errors(q);
+  const e400 = pickError(errs, 400, /./), e404 = pickError(errs, 404, /not\s+found/i);
+  const d = docVar(col.name), props = [], pop = new Map();
+  // the query name may equal the doc variable (department / department): rename the doc
+  const t = docVar(ref.target.name) === qp ? docVar(ref.target.name) + "Doc" : docVar(ref.target.name);
+  for (const k of Object.keys(sample.json[0])) {
+    const e = deepKeyExpr(k, col, data, d);
+    if (!e) return null;
+    if (typeof e === "string") props.push(`${k}: ${e}`); else { props.push(`${k}: ${e.expr}`); addPopulate(pop, e); }
+  }
+  // 404 message: the sample name in the message becomes the query value
+  const sampleName = e404 && (e404.message.match(new RegExp(`${ref.target.model}\\s+(\\S+)`, "i")) || [])[1];
+  const msg404 = e404 ? (sampleName ? "`" + e404.message.replace(sampleName, "${" + qp + "}") + "`" : js(e404.message)) : "`" + `${ref.target.model} \${${qp}} not found` + "`";
+  const sort = sortRule(q);
+  const lines = [`      const { ${qp} } = req.query;`,
+    ...guard(`!${qp}`, 400, paramMessage(e400?.message || `${qp} is required`, qp)), "",
+    `      // find the ${singular(ref.target.name)} by its ${nameField} first, then filter by its _id`,
+    `      const ${t} = await db.${ref.target.model}.findOne({ ${nameField}: ${qp} }).lean();`,
+    ...guard(`!${t}`, 404, msg404), "",
+    `      const ${d}List = await db.${col.model}.find({ ${ref.field}: ${t}._id })`,
+    ...populateLines(pop),
+    sort ? `        .sort({ ${sort.field}: ${sort.dir} })` : "",
+    `        .lean();`, "",
+    `      const result = ${d}List.map((${d}) => (${objectLiteral(props, "      ")}));`, "",
+    `      return res.status(200).json(result);`].filter(x => x !== "");
+  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}sBy${cap(qp)}`, lines, "fa-query-by-ref-name");
+}
+
+// GET /patients/:patientId/appointments : direct child list, fields up to two references away, counters
+function childListDeep(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 3 || !/^:\w+$/.test(p[1])) return null;
+  const parent = colForSegment(data, p[0]), child = colForSegment(data, p[2]);
+  if (!parent || !child) return null;
+  const link = refFields(data, child).find(r => r.target === parent && !r.many);
+  const sample = successSample(q);
+  if (!link || !sample || Array.isArray(sample.json)) return null;
+  const listKey = Object.keys(sample.json).find(k => Array.isArray(sample.json[k]));
+  if (!listKey || !sample.json[listKey][0]) return null;
+  const r = rules(q);
+  const pid = p[1].slice(1), pv = docVar(parent.name);
+  const pop = new Map(), itemProps = [];
+  for (const k of Object.keys(sample.json[listKey][0])) {
+    const e = deepKeyExpr(k, child, data, "item");
+    if (!e) return null;
+    if (typeof e === "string") itemProps.push(`${k}: ${e}`); else { itemProps.push(`${k}: ${e.expr}`); addPopulate(pop, e); }
+  }
+  if (![...pop.values()].some(x => x.nested.size)) return null;      // one level only: older templates
+  const outer = [];
+  for (const k of Object.keys(sample.json)) {
+    if (k === listKey) { outer.push(`${k}: list.map((item) => (${objectLiteral(itemProps, "        ")}))`); continue; }
+    const cnt = r.match(new RegExp(`${k}\\s+is\\s+the\\s+number\\s+of\\s+\\w+(?:\\s+with\\s+status)?\\s+"?([A-Z_]+)"?`, "i"));
+    if (cnt) { outer.push(`${k}: list.filter((item) => item.status === ${js(cnt[1])}).length`); continue; }
+    if (/^(total|count)/i.test(k)) { outer.push(`${k}: list.length`); continue; }
+    const f = keyOnCol(k, parent);
+    if (!f) return null;
+    outer.push(`${k}: ${pv}.${f}`);
+  }
+  const errs = errors(q);
+  const e400 = pickError(errs, 400, /invalid/i), e404 = pickError(errs, 404, /not\s+found/i);
+  const sort = sortRule(q);
+  const lines = [`      const { ${pid} } = req.params;`, "",
+    ...guard(`!mongoose.Types.ObjectId.isValid(${pid})`, 400, paramMessage(e400?.message || `Invalid ${pid}: x`, pid)), "",
+    `      const ${pv} = await db.${parent.model}.findById(${pid}).lean();`,
+    ...guard(`!${pv}`, 404, paramMessage(e404?.message || `${parent.model} not found`, pid)), "",
+    `      const list = await db.${child.model}.find({ ${link.field}: ${pid} })`,
+    ...populateLines(pop),
+    sort ? `        .sort({ ${sort.field}: ${sort.dir} })` : "",
+    `        .lean();`, "",
+    `      return res.status(200).json(${objectLiteral(outer, "      ")});`].filter(x => x !== "");
+  return solution(q, contract, camel(parent.name).toLowerCase(), `get${cap(p[2])}Of${parent.model}`, lines, "fa-child-list-deep");
+}
+
+// GET /reports/...?month=YYYY-MM : group one collection by a reference, count per status, computed column, two-key sort
+function monthlyStatusReport(q, contract, data) {
+  if (contract.method !== "GET" || contract.params.length || contract.query.length !== 1) return null;
+  const r = rules(q);
+  const qp = contract.query[0];
+  if (!/YYYY-MM/.test(r)) return null;
+  const gm = r.match(/group\s+(?:\w+\s+)?by\s+(\w+)/i);
+  const sample = successSample(q);
+  if (!gm || !sample || !Array.isArray(sample.json) || !sample.json[0]) return null;
+  const target = colForSegment(data, gm[1]);
+  // source: a collection with a reference to the target and a date field
+  const src = Object.values(data.cols).find(c => c !== target && refFields(data, c).some(x => x.target === target && !x.many)
+    && c.fields.some(f => /Date$|At$|^date$/i.test(f)));
+  if (!target || !src) return null;
+  const ref = refFields(data, src).find(x => x.target === target && !x.many);
+  const dateF = (src.fields.find(f => new RegExp(f, "i").test(r) && /Date$|At$|^date$/i.test(f)) || src.fields.find(f => /Date$|At$|^date$/i.test(f)));
+  const keys = Object.keys(sample.json[0]);
+  const group = {}, project = { _id: 0 };
+  const calc = r.match(/(\w+)\s*=\s*(\w+)\s*[x×*]\s*(\w+)/);
+  for (const k of keys) {
+    const cnt = r.match(new RegExp(`${k}\\s+is\\s+the\\s+number\\s+of\\s+"?([A-Z_]+)"?`, "i"));
+    if (cnt) { group[k] = `{ $sum: { $cond: [{ $eq: ["$status", ${js(cnt[1])}] }, 1, 0] } }`; project[k] = 1; continue; }
+    if (calc && calc[1] === k && keys.includes(calc[2]) && target.fields.includes(calc[3])) { project[k] = `{ $multiply: ["$${calc[2]}", "$target.${calc[3]}"] }`; continue; }
+    const tf = keyOnCol(k, target);
+    if (!tf) return null;
+    project[k] = `"$target.${tf}"`;
+  }
+  const sorts = [...r.matchAll(/sort\s+by\s+(\w+)\s+in\s+(asc|desc)\w*/gi)].filter(m => keys.includes(m[1]));
+  const errs = errors(q);
+  const e400 = pickError(errs, 400, /./);
+  const fmt = o => `{ ${Object.entries(o).map(([k, v]) => `${k}: ${v}`).join(", ")} }`;
+  const lines = [`      const { ${qp} } = req.query;`,
+    ...guard(`!${qp} || !/^\\d{4}-(0[1-9]|1[0-2])$/.test(${qp})`, 400, js(e400?.message || `${qp} must have the format YYYY-MM`)), "",
+    `      // first day of the month .. first day of the next month (UTC)`,
+    `      const start = new Date(\`\${${qp}}-01T00:00:00.000Z\`);`,
+    `      const end = new Date(start);`,
+    `      end.setUTCMonth(end.getUTCMonth() + 1);`, "",
+    `      const result = await db.${src.model}.aggregate([`,
+    `        { $match: { ${dateF}: { $gte: start, $lt: end } } },`,
+    `        { $group: { _id: "$${ref.field}", ${Object.entries(group).map(([k, v]) => `${k}: ${v}`).join(", ")} } },`,
+    `        { $lookup: { from: db.${target.model}.collection.name, localField: "_id", foreignField: "_id", as: "target" } },`,
+    `        { $unwind: "$target" },`,
+    `        { $project: ${fmt(project)} },`,
+    sorts.length ? `        { $sort: { ${sorts.map(m => `${m[1]}: ${/^desc/i.test(m[2]) ? -1 : 1}`).join(", ")} } },` : "",
+    `      ]);`, "", `      return res.status(200).json(result);`].filter(x => x !== "");
+  const name = (parts(contract.endpoint).pop() || "report").replace(/-(\w)/g, (x, c) => c.toUpperCase());
+  return solution(q, contract, "report", `get${cap(name)}Report`, lines, "fa-monthly-status-report");
+}
+
+// PUT /appointments/:id/cancel : action on a document that must belong to the user of the access key
+function ownStatusAction(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (!["PUT", "PATCH"].includes(contract.method) || p.length !== 3 || !/^:\w+$/.test(p[1]) || /^:/.test(p[2])) return null;
+  const col = colForSegment(data, p[0]);
+  const r = rules(q);
+  const setM = r.match(/set\s+status\s*=\s*"?(\w+)"?/i);
+  if (!col || !setM || !col.fields.includes("status")) return null;
+  const owner = refFields(data, col).find(x => !x.many && x.target.fields.includes("access_key"));
+  if (!owner) return null;
+  const id = p[1].slice(1), v = docVar(col.name);
+  const errs = errors(q);
+  const e404 = pickError(errs, 404, /not\s+found/i), eOwn = pickError(errs, 403, /own|belong/i);
+  const eState = errs.find(e => e.status === 409);
+  const notM = r.match(/status\s+is\s+not\s+"?([A-Z_]+)"?/);
+  const body = requestBody(q) || {};
+  const bodyFields = Object.keys(body).filter(k => col.fields.includes(k));
+  const lines = [`      const { ${id} } = req.params;`,
+    ...(bodyFields.length ? [`      const { ${bodyFields.join(", ")} } = req.body || {};`] : []), "",
+    `      const ${v} = mongoose.Types.ObjectId.isValid(${id}) ? await db.${col.model}.findById(${id}) : null;`,
+    ...guard(`!${v}`, 404, js(e404?.message || `${col.model} not found`)), "",
+    `      // only the owner (user of the access key) may do this`,
+    ...guard(`String(${v}.${owner.field}) !== String(req.accessUser._id)`, eOwn?.status || 403, js(eOwn?.message || "Forbidden")), ""];
+  if (notM) lines.push(...guard(`${v}.status !== ${js(notM[1])}`, eState?.status || 409, js(eState?.message || `Status must be ${notM[1]}`)), "");
+  lines.push(`      ${v}.status = ${js(setM[1])};`,
+    ...bodyFields.map(f => `      ${v}.${f} = ${f} ?? "";`),
+    `      await ${v}.save();`, "");
+  const sample = successSample(q);
+  let out = v;
+  if (sample && !Array.isArray(sample.json)) {
+    out = objectLiteral(Object.entries(sample.json).map(([k, val]) => {
+      if (val && typeof val === "object" && !Array.isArray(val))
+        return `${k}: ${objectLiteral(Object.keys(val).map(x => `${x}: ${v}.${/^_?id$/i.test(x) ? "_id" : x}`), "        ")}`;
+      return /^_?id$/i.test(k) ? `${k}: ${v}._id` : col.fields.includes(k) ? `${k}: ${v}.${k}` : `${k}: ${js(val)}`;
+    }), "      ");
+  }
+  lines.push(`      return res.status(${sample?.status || 200}).json(${out});`);
+  return solution(q, contract, camel(col.name).toLowerCase(), `${p[2].replace(/-(\w)/g, (x, c) => c.toUpperCase())}${col.model}`, lines, "fa-own-status-action");
+}
+
 function generateExtraSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
   const viaShape = outputShapeRead(q, contract, sampleJsons);
   if (viaShape) return viaShape;
-  for (const gen of [queryListWithRef, bridgeChildList, chainGroupReport,
+  for (const gen of [queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction,
+    queryListWithRef, bridgeChildList, chainGroupReport,
     queryListFilter, groupByQuery, childSummary, entryStatusPatch, bulkAddToArray, bulkChildStatus,
     refArrayOfParent,
     listByRefParam, ownerSummary, listWithRefArray,
@@ -2600,7 +2808,7 @@ const withData = fn => (q, contract, sampleJsons) => fn(q, contract, buildData(s
 // shapes that must run before the original CRUD generator (it would answer them with a plain save/find)
 function preCrudSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
-  for (const gen of [queryListWithRef, bridgeChildList, chainGroupReport, createWithDateRange, createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
+  for (const gen of [queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction, queryListWithRef, bridgeChildList, chainGroupReport, createWithDateRange, createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
     createWithTotal, createWithLinks, bookSeats, createWithStock, createOrderWithStock, updateOrderItems, itemSalesReport]) {
     try {
       const out = gen(q, contract, data);
