@@ -1930,7 +1930,7 @@ app.post("/api/codegen", async (req, res) => {
     }
 
     const layout = detectLayout(examJson.questions);
-    res.json({ models, modelsIndex, controllers, routes, layout, inlineRouteFile: layout === "inline" ? buildInlineRouteFile(controllers, routes) : null });
+    res.json({ models, modelsIndex, controllers, routes, layout, inlineRouteFile: layout === "inline" ? buildInlineRouteFile(controllers, routes, examJson.questions) : null });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2065,7 +2065,7 @@ app.post("/api/pipeline", async (req, res) => {
     // Step 6: Return everything
     console.log("[DONE] Pipeline complete");
     const layout = detectLayout(examJson.questions);
-    res.json({ ocrText: combinedText, examJson, models, modelsIndex, controllers, routes, fallback: usedFallback, layout, inlineRouteFile: layout === "inline" ? buildInlineRouteFile(controllers, routes) : null });
+    res.json({ ocrText: combinedText, examJson, models, modelsIndex, controllers, routes, fallback: usedFallback, layout, inlineRouteFile: layout === "inline" ? buildInlineRouteFile(controllers, routes, examJson.questions) : null });
   } catch (err) {
     res.status(500).json({ error: err.message, step: "pipeline" });
   }
@@ -2087,62 +2087,93 @@ app.post("/api/fix-code", async (req, res) => {
 
 
 // ─── Output layout (added) ───
-// "inline": template-pe-sdn302 (no JWT) - every handler is written inside routes/api.route.js.
-// "mvc-jwt": template-pe-sdn302-mvc-jwt - controllers/ + routes/ + middlewares/ (the tool's usual output).
-function detectLayout(questions) {
+// Always the no-JWT template (template-pe-sdn302): every handler is written inside routes/api.route.js.
+// Papers with JWT get their login / token code in the same file (needs jsonwebtoken, maybe bcryptjs).
+function detectLayout() {
+  return "inline";
+}
+function usesJwt(questions) {
   const text = (questions || []).map(q => `${q.url || ""}\n${q.rawQuestion || ""}`).join("\n");
-  return /\bjwt\b|jsonwebtoken|bearer|\btoken\b|\/login\b|\/register\b/i.test(text) ? "mvc-jwt" : "inline";
+  return /\bjwt\b|jsonwebtoken|bearer|\/login\b|\/register\b/i.test(text);
 }
 
-// controller (module.exports = { handler: async (req, res, next) => { try { ... } catch ... } }) -> body + helpers
-function splitController(code) {
+// one handler of a controller: "name: async (req, res, next) => { try { BODY } catch (error) {"
+function handlerBody(code, name) {
+  const src = stripMarkdownFences(String(code || ""));
+  const start = src.search(new RegExp(`(^|\\n)\\s*${name}\\s*:\\s*async`));
+  if (start < 0) return null;
+  const tryAt = src.indexOf("try {", start);
+  // the handler's own catch: first "} catch (error)" whose indent is 4 spaces (inner try/catch use other names/indent)
+  const re = /\n {4}\} catch \(error\) \{/g;
+  re.lastIndex = tryAt;
+  const m = re.exec(src);
+  if (tryAt < 0 || !m) return null;
+  return src.slice(tryAt + 5, m.index + 1).replace(/^\n/, "").replace(/\s+$/, "");
+}
+
+// helper functions / extra requires written above module.exports in a controller
+function controllerHead(code) {
   const src = stripMarkdownFences(String(code || ""));
   const exp = src.indexOf("module.exports");
   const head = exp < 0 ? "" : src.slice(0, exp);
-  const helpers = head.split("\n").filter(l => !/require\(\s*["'](?:mongoose|\.\.\/models)["']\s*\)/.test(l)).join("\n").trim();
-  const tryAt = src.indexOf("try {", exp);
-  const catchAt = src.lastIndexOf("} catch (error)");
-  if (tryAt < 0 || catchAt < tryAt) return null;
-  return { helpers, body: src.slice(tryAt + 5, catchAt).replace(/^\n/, "").replace(/\s+$/, "") };
+  const imports = [], helpers = [];
+  for (const line of head.split("\n")) {
+    if (/require\(\s*["'](?:mongoose|\.\.\/models)["']\s*\)/.test(line)) continue;
+    if (/^const\s+\w+\s*=\s*require\(/.test(line.trim())) imports.push(line.trim().replace(/;?$/, ";"));
+    else helpers.push(line);
+  }
+  return { imports, helpers: helpers.join("\n").trim() };
 }
 
-// one question -> "ApiRouter.get(path, [middlewares,] async (req, res, next) => { ... })" in the template style
+// one question (one or more ApiRouter lines) -> template-style inline routes
 function inlineRoute(route, controller) {
   const code = stripMarkdownFences(String(route.code || ""));
   const imports = [];
   for (const m of code.matchAll(/^const\s+(\w+)\s*=\s*require\(["']([^"']+)["']\);?\s*$/gm)) {
     if (!/controllers\//.test(m[2])) imports.push(m[0].trim().replace(/;?$/, ";"));
   }
-  const call = code.match(/ApiRouter\.(get|post|put|patch|delete)\(\s*["']([^"']+)["']\s*,([^\n]*)\);/i);
-  const parts = controller && splitController(controller.code);
-  if (!call || !parts) return { imports, helpers: "", code: `// Question ${route.questionId}: ${route.method} ${route.url}\n${code.replace(/^const\s+[^;]+require\([^;]+;\s*$/gm, "").trim()}` };
-  const args = call[3].split(",").map(x => x.trim()).filter(Boolean);
-  const middlewares = args.slice(0, -1);
-  // controller bodies sit at 6 spaces; the template puts them at 8 (inside try)
-  const body = parts.body.split("\n").map(l => l.replace(/^ {6}/, "        ")).join("\n");
-  const lines = [
-    `// Question ${route.questionId}: ${route.method} ${route.url}`,
-    `ApiRouter.${call[1].toLowerCase()}("${call[2]}", ${middlewares.map(m => m + ", ").join("")}async (req, res, next) => {`,
-    `    try {`, body,
-    `    } catch (error) {`,
-    `        res.status(500).json({`,
-    `            error: {`, `                status: 500,`, `                message: error.message`, `            }`, `        });`,
-    `    }`, `});`];
-  return { imports, helpers: parts.helpers, code: lines.join("\n") };
+  const head = controller ? controllerHead(controller.code) : { imports: [], helpers: "" };
+  const blocks = [];
+  for (const call of code.matchAll(/ApiRouter\.(get|post|put|patch|delete)\(\s*["']([^"']+)["']\s*,([^\n]*)\);/gi)) {
+    const args = call[3].split(",").map(x => x.trim()).filter(Boolean);
+    const handler = (args[args.length - 1] || "").split(".").pop();
+    const body = controller && handlerBody(controller.code, handler);
+    if (!body) return null;
+    const middlewares = args.slice(0, -1);
+    // controller bodies sit at 6 spaces; the template puts them at 8 (inside try)
+    const inner = body.split("\n").map(l => l.replace(/^ {6}/, "        ")).join("\n");
+    blocks.push([
+      `ApiRouter.${call[1].toLowerCase()}("${call[2]}", ${middlewares.map(m => m + ", ").join("")}async (req, res, next) => {`,
+      `    try {`, inner,
+      `    } catch (error) {`,
+      `        res.status(500).json({`,
+      `            error: {`, `                status: 500,`, `                message: error.message`, `            }`, `        });`,
+      `    }`, `});`].join("\n"));
+  }
+  if (!blocks.length) return null;
+  return { imports: [...imports, ...head.imports], helpers: head.helpers, code: `// Question ${route.questionId}: ${route.method} ${route.url}\n${blocks.join("\n\n")}` };
 }
 
-// full routes/api.route.js for the no-JWT template
-function buildInlineRouteFile(controllers, routes) {
+// full routes/api.route.js in the style of template-pe-sdn302
+function buildInlineRouteFile(controllers, routes, questions) {
   const imports = new Set(), helpers = new Set(), blocks = [];
   for (const r of routes || []) {
     const c = (controllers || []).find(x => x.questionId === r.questionId);
     const one = inlineRoute(r, c);
+    if (!one) {
+      // no code for this question (no template): keep the tool's comment / reason
+      const note = `// Question ${r.questionId}: ${r.method} ${r.url}\n${String(r.code || "").replace(/^const\s+[^;]+require\([^;]+;\s*$/gm, "").trim()}`;
+      blocks.push(note); r.inlineCode = note; continue;
+    }
     one.imports.forEach(i => imports.add(i));
     if (one.helpers) helpers.add(one.helpers);
     blocks.push(one.code);
     r.inlineCode = one.code;   // shown in the Q<n> tab
   }
-  return [
+  const jwt = usesJwt(questions) || [...imports].some(i => /jsonwebtoken/.test(i));
+  const notes = jwt ? [
+    "// JWT: npm install jsonwebtoken" + ([...imports].some(i => /bcrypt/.test(i)) ? " bcryptjs" : "") + "   and add JWT_SECRET=... to .env", ""] : [];
+  return [...notes,
     'const express = require("express");',
     'const mongoose = require("mongoose");',
     'const db = require("../models");',
@@ -2240,7 +2271,7 @@ app.post("/api/write-files", (req, res) => {
 
     // no-JWT template: the whole routes/api.route.js with handlers written inline
     if (inline && routes && routes.length) {
-      const final = buildInlineRouteFile(controllers, routes);
+      const final = buildInlineRouteFile(controllers, routes, req.body.examJson?.questions);
       try { new Function(final); } catch (error) {
         throw new Error(`routes/api.route.js is invalid: ${error.message}`);
       }

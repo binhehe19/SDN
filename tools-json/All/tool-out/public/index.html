@@ -664,7 +664,7 @@ function renderCode(codeData) {
     const isFirst = tabs.length === 0;
     const inline = codeData.layout === "inline" && codeData.inlineRouteFile;
     if (inline) allRoutesCode = codeData.inlineRouteFile;
-    const layoutNote = inline ? "routes/api.route.js - template thường (không JWT, code viết thẳng trong route)" : "routes/api.route.js - template MVC JWT (controllers/ + routes/)";
+    const layoutNote = "routes/api.route.js - template-pe-sdn302 (code viết thẳng trong route)";
     tabs.push({ label: "All Routes", filename: layoutNote, code: allRoutesCode, source: "ai" });
     tabHtmlParts.push(`<div class="tab tab-ai${isFirst ? " active" : ""}" onclick="switchTab(${tabs.length - 1})">All Routes</div>`);
 
