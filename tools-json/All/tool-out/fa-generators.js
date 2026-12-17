@@ -2083,6 +2083,8 @@ function bodySample(q, after = /Response/i) {
   // type words (Number, ObjectId) become strings so the sample parses; replace only inside the block
   return at < 0 ? null : parseJsonAt(raw.slice(from + at).replace(/:\s*(Number|Boolean|ObjectId)\b/g, ': "$1"'), 0);
 }
+const DATE_FMT_UTC = DATE_FMT_HELPER.replace("// DD/MM/YYYY HH:mm", "// DD/MM/YYYY HH:mm (UTC, as the paper says)").replace(/get(Date|Month|FullYear|Hours|Minutes)\(\)/g, "getUTC$1()");
+const dateHelper = q => /\bUTC\b/.test(q.rawQuestion || "") ? DATE_FMT_UTC : DATE_FMT_HELPER;
 const isDateFmt = v => typeof v === "string" && /DD\/MM\/YYYY/i.test(v);
 // embedded array items of a doc -> only the sample's keys, optionally only "available" ones
 function seatList(expr, arrSample, q, info) {
@@ -2115,12 +2117,15 @@ function listByRefParam(q, contract, data) {
   }
   const notFound = (q.rawQuestion || "").match(/404[^:\n]*:\s*([^\n]+)/)?.[1]?.trim().replace(/\.$/, "") || "Not found";
   const lines = [`      const { ${param} } = req.params;`, "",
-    `      const ${v}List = mongoose.Types.ObjectId.isValid(${param})`,
-    `        ? await db.${col.model}.find({ ${param} })${pops.join("")}.lean()`, `        : [];`,
+    ...(/400[^\n]*(?:valid|ObjectId)/i.test(q.rawQuestion || "")
+      ? [...guard(`!mongoose.Types.ObjectId.isValid(${param})`, 400, js(`Invalid ${param}`)), "",
+        `      const ${v}List = await db.${col.model}.find({ ${param} })${pops.join("")}.lean();`]
+      : [`      const ${v}List = mongoose.Types.ObjectId.isValid(${param})`,
+        `        ? await db.${col.model}.find({ ${param} })${pops.join("")}.lean()`, `        : [];`]),
     ...guard(`${v}List.length === 0`, 404, js(notFound)), "",
     `      const result = ${v}List.map((${v}) => (${objectLiteral(props, "      ")}));`, "",
     `      return res.status(200).json(result);`];
-  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}sBy${cap(param)}`, lines, "fa-list-by-ref-param", DATE_FMT_HELPER);
+  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}sBy${cap(param)}`, lines, "fa-list-by-ref-param", dateHelper(q));
 }
 
 // GET /ticket/:userId -> { userId, ticketInfo: [...from ticket, showtime, movie], totalAmount }
@@ -2220,7 +2225,7 @@ function listWithRefArray(q, contract, data) {
     `        .lean();`, "",
     `      const result = ${v}List.map((${v}) => (${objectLiteral(props, "      ")}));`, "",
     `      return res.status(200).json(result);`];
-  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}s`, lines, "fa-list-with-ref-array", DATE_FMT_HELPER);
+  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}s`, lines, "fa-list-with-ref-array", dateHelper(q));
 }
 
 // POST /tickets { userId, showtimeId, seats: [{ seatNumber, type, price, discount }] } -> book seats inside the showtime
@@ -2235,13 +2240,14 @@ function bookEmbeddedSeats(q, contract, data) {
   const seatsKey = Object.keys(body).find(k => Array.isArray(body[k]));
   const refs = refFields(data, col).filter(r => Object.keys(body).includes(r.field));
   const show = refs.find(r => r.target.arrays[seatsKey]);
-  if (!seatsKey || !show || !/seat/i.test(seatsKey)) return null;
+  if (!seatsKey || !show || !/seat|spot/i.test(seatsKey)) return null;
   const seatInfo = show.target.arrays[seatsKey];
   const avail = seatInfo.statuses.find(s => /available/i.test(s)) || "available";
   const bookedSt = seatInfo.statuses.find(s => /booked/i.test(s)) || "booked";
   const types = (raw.match(/type\s*:\s*Either\s+(\w+)\s+or\s+(\w+)/i) || []).slice(1);
   const seatKeys = Object.keys(body[seatsKey][0] || {});
-  const numKey = seatKeys.find(k => /seat/i.test(k)) || "seatNumber";
+  const numKey = seatKeys.find(k => /seat|spot/i.test(k)) || "seatNumber";
+  const unit = cap(singular(seatsKey));
   const totalField = col.fields.find(f => /total/i.test(f)) || "totalPrice";
   const timeField = col.fields.find(f => /(?:Time|Date|At)$/.test(f) && !/Id$/.test(f));
   const respKey = (raw.match(/"message"\s*:\s*"[^"]*"\s*,\s*"(\w+)"/) || [])[1] || singular(col.name);
@@ -2266,7 +2272,7 @@ function bookEmbeddedSeats(q, contract, data) {
   lines.push("", `      // every requested seat must exist and be ${avail}`,
     `      for (const seat of ${seatsKey}) {`,
     `        const found = ${sv}.${seatsKey}.find((item) => item.${numKey} === seat.${numKey});`,
-    ...guard(`!found || found.status !== ${js(avail)}`, 409, `\`Seat \${seat.${numKey}} is already booked or invalid\``, "        "), `      }`, "",
+    ...guard(`!found || found.status !== ${js(avail)}`, 409, `\`${unit} \${seat.${numKey}} is already booked or invalid\``, "        "), `      }`, "",
     `      const formattedSeats = ${seatsKey}.map((seat) => ({`,
     `        ${numKey}: seat.${numKey},`, `        price: seat.price,`,
     `        details: { type: seat.type, discount: seat.discount ?? 0 },`, `      }));`,
@@ -2280,6 +2286,170 @@ function bookEmbeddedSeats(q, contract, data) {
     `        found.status = ${js(bookedSt)};`, `      }`, `      await ${sv}.save();`, "",
     `      return res.status(201).json({ message: ${js(message)}, ${respKey}: ${v} });`);
   return solution(q, contract, camel(col.name).toLowerCase(), `create${col.model}`, lines.filter(l => l !== ""), "fa-book-embedded-seats");
+}
+
+// ═══ Gym (đề tự ôn 3) = SU25 B5 with other names: owner summary under /<col>/<owner>/:ownerId,
+//     parent list with children found through the child's reference, cancel a booking ═══
+
+// item key -> expression on child doc c: own field, "<arr>Count", or a field one / two references away
+function hopKey(k, col, data, c, pops) {
+  if (lc(k) === lc(singular(col.name) + "Id") || k === "_id") return `${c}._id`;
+  const r0 = refFields(data, col).find(r => r.field === k);
+  if (r0) return `${c}.${k}?._id || ${c}.${k}`;
+  if (col.fields.includes(k)) return `${c}.${k}`;
+  const cnt = k.match(/^(\w+?)Count$/);
+  const arr = cnt && Object.keys(col.arrays).find(a => lc(singular(a)) === lc(cnt[1]) || lc(a) === lc(cnt[1]));
+  if (arr) return `(${c}.${arr} || []).length`;
+  const avail = k.match(/^available(\w+)$/i);
+  const arr2 = avail && Object.keys(col.arrays).find(a => lc(a) === lc(avail[1]));
+  if (arr2) {
+    const st = col.arrays[arr2].statuses.find(x => /available/i.test(x)) || "available";
+    return `(${c}.${arr2} || []).filter((item) => item.status === ${js(st)}).length`;
+  }
+  // courseTitle / category / duration: a field of a referenced doc, one or two hops away
+  for (const r1 of refFields(data, col)) {
+    if (r1.many) continue;
+    const pre = lc(singular(r1.target.name));
+    const f = r1.target.fields.find(x => x === k) || (lc(k).startsWith(pre) && r1.target.fields.find(x => lc(x) === lc(k).slice(pre.length)));
+    if (f) { (pops[r1.field] = pops[r1.field] || { sel: new Set(), sub: {} }).sel.add(f); return `${c}.${r1.field}?.${f}`; }
+    for (const r2 of refFields(data, r1.target)) {
+      if (r2.many) continue;
+      const pre2 = lc(singular(r2.target.name));
+      const f2 = r2.target.fields.find(x => x === k) || (lc(k).startsWith(pre2) && r2.target.fields.find(x => lc(x) === lc(k).slice(pre2.length)));
+      if (!f2) continue;
+      const node = (pops[r1.field] = pops[r1.field] || { sel: new Set(), sub: {} });
+      node.sel.add(r2.field);
+      (node.sub[r2.field] = node.sub[r2.field] || new Set()).add(f2);
+      return `${c}.${r1.field}?.${r2.field}?.${f2}`;
+    }
+  }
+  return null;
+}
+const hopPopulate = (pops, indent = "        ") => Object.entries(pops).map(([f, p]) => {
+  const subs = Object.entries(p.sub);
+  return subs.length
+    ? `${indent}.populate({ path: "${f}", select: "${[...p.sel].join(" ")}", populate: [${subs.map(([f2, s2]) => `{ path: "${f2}", select: "${[...s2].join(" ")}" }`).join(", ")}] })`
+    : `${indent}.populate("${f}", "${[...p.sel].join(" ")}")`;
+});
+
+// GET /enrollments/member/:memberId -> { memberId, memberName, enrollments: [...], totalAmount }
+function ownerSummaryNested(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 3 || !/^:\w+$/.test(p[2])) return null;
+  const col = colForSegment(data, p[0]);
+  const param = p[2].slice(1);
+  if (!col || lc(p[1] + "Id") !== lc(param) || !col.fields.includes(param)) return null;
+  const ownerRef = refFields(data, col).find(r => r.field === param);
+  const sample = bodySample(q);
+  if (!ownerRef || !sample || Array.isArray(sample)) return null;
+  const arrKey = Object.keys(sample).find(k => Array.isArray(sample[k]));
+  if (!arrKey || !sample[arrKey][0]) return null;
+  const owner = ownerRef.target, ov = docVar(owner.name), c = docVar(col.name);
+  const sumField = col.fields.find(f => /total|price|amount/i.test(f) && typeof (col.docs[0] || {})[f] === "number");
+  const pops = {}, items = [];
+  for (const k of Object.keys(sample[arrKey][0])) {
+    const e = hopKey(k, col, data, c, pops);
+    if (!e) return null;
+    items.push(`${k}: ${e}`);
+  }
+  const top = [];
+  for (const k of Object.keys(sample)) {
+    if (k === arrKey) { top.push(`${k}: items`); continue; }
+    if (k === param) { top.push(`${k}: ${ov}._id`); continue; }
+    if (/total|amount|sum/i.test(k) && sumField) { top.push(`${k}: ${c}List.reduce((sum, ${c}) => sum + (${c}.${sumField} || 0), 0)`); continue; }
+    const pre = lc(singular(owner.name));
+    const f = lc(k).startsWith(pre) && owner.fields.find(x => lc(x) === lc(k).slice(pre.length));
+    if (!f) return null;
+    top.push(`${k}: ${ov}.${f}`);
+  }
+  const raw = String(q.rawQuestion || "");
+  const ownerMsg = raw.match(new RegExp(`404[^:\\n]*:\\s*(${owner.model}[^\\n.(]*not found)`, "i"))?.[1]?.trim() || `${owner.model} not found`;
+  const emptyMsg = raw.match(/404[^:\n]*:\s*(No [^\n.(]+)/i)?.[1]?.trim();
+  const lines = [`      const { ${param} } = req.params;`, "",
+    `      const ${ov} = mongoose.Types.ObjectId.isValid(${param}) ? await db.${owner.model}.findById(${param}).lean() : null;`,
+    ...guard(`!${ov}`, 404, js(ownerMsg)), "",
+    `      const ${c}List = await db.${col.model}.find({ ${param} })`, ...hopPopulate(pops), `        .lean();`,
+    ...(emptyMsg ? guard(`${c}List.length === 0`, 404, js(emptyMsg)) : []), "",
+    `      const items = ${c}List.map((${c}) => (${objectLiteral(items, "      ")}));`, "",
+    `      return res.status(200).json(${objectLiteral(top, "      ")});`];
+  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}sOf${owner.model}`, lines, "fa-owner-summary-nested");
+}
+
+// GET /studios -> each studio with its classes (classes.studioId = studio._id), "address, city", counts, sort
+function listWithChildren(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 1) return null;
+  const col = colForSegment(data, p[0]);
+  const sample = bodySample(q);
+  if (!col || !Array.isArray(sample) || !sample[0]) return null;
+  const arrKey = Object.keys(sample[0]).find(k => Array.isArray(sample[0][k]) && sample[0][k][0] && typeof sample[0][k][0] === "object");
+  const child = arrKey && colForSegment(data, arrKey);
+  const link = child && refFields(data, child).find(r => r.target === col && !r.many);
+  if (!link) return null;
+  const v = docVar(col.name), c = docVar(child.name), pops = {}, childProps = [];
+  for (const [k, val] of Object.entries(sample[0][arrKey][0])) {
+    if (isDateFmt(val) && child.fields.includes(k)) { childProps.push(`${k}: formatDate(${c}.${k})`); continue; }
+    const e = hopKey(k, child, data, c, pops);
+    if (!e) return null;
+    childProps.push(`${k}: ${e}`);
+  }
+  const props = [];
+  for (const [k, val] of Object.entries(sample[0])) {
+    if (k === arrKey) { props.push(`${k}: ${c}List.filter((${c}) => String(${c}.${link.field}) === String(${v}._id)).map((${c}) => (${objectLiteral(childProps, "        ")}))`); continue; }
+    if (k === "_id" || col.fields.includes(k)) { props.push(`${k}: ${v}.${k}`); continue; }
+    // "address, city" -> fields of the document joined with ", "
+    const subs = typeof val === "string" ? val.split(/\s*,\s*/) : [];
+    if (subs.length > 1 && subs.every(x => col.fields.includes(x))) { props.push(`${k}: [${subs.map(x => `${v}.${x}`).join(", ")}].filter(Boolean).join(", ")`); continue; }
+    return null;
+  }
+  const sm = String(q.rawQuestion || "").match(new RegExp(`${arrKey}[^\\n]*sorted\\s+by\\s+(\\w+)\\s*(asc|desc)?`, "i"));
+  const sort = sm && child.fields.includes(sm[1]) ? `        .sort({ ${sm[1]}: ${/desc/i.test(sm[2] || "") ? -1 : 1} })` : "";
+  const lines = [`      const ${v}List = await db.${col.model}.find().lean();`,
+    `      const ${c}List = await db.${child.model}.find()`, ...hopPopulate(pops), ...(sort ? [sort] : []), `        .lean();`, "",
+    `      const result = ${v}List.map((${v}) => (${objectLiteral(props, "      ")}));`, "",
+    `      return res.status(200).json(result);`];
+  return solution(q, contract, camel(col.name).toLowerCase(), `get${col.model}sWith${cap(arrKey)}`, lines, "fa-list-with-children", dateHelper(q));
+}
+
+// POST /enrollments/cancel { enrollmentId, memberId } -> owner check, spots back to "available", delete
+function cancelEmbeddedBooking(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "POST" && contract.method !== "PUT" && contract.method !== "PATCH" || !/cancel/i.test(p[p.length - 1] || "")) return null;
+  const col = colForSegment(data, p[0]);
+  const raw = String(q.rawQuestion || "");
+  const rb = raw.match(/Request\s+Body\s*:?/i);
+  const body = rb ? parseJsonAt(raw.slice(rb.index + raw.slice(rb.index).search(/[{[]/)).replace(/:\s*(Number|Boolean|ObjectId)\b/g, ': "$1"'), 0) : null;
+  if (!col || !body) return null;
+  const idKey = Object.keys(body).find(k => lc(k) === lc(singular(col.name) + "Id"));
+  const ownerKey = Object.keys(body).find(k => k !== idKey && refFields(data, col).some(r => r.field === k));
+  const arr = Object.keys(col.arrays).find(a => refFields(data, col).some(r => r.target.arrays[a]));
+  const parentRef = arr && refFields(data, col).find(r => r.target.arrays[arr]);
+  if (!idKey || !arr || !parentRef) return null;
+  const numKey = col.arrays[arr].fields.find(f => /number|code|seat|spot/i.test(f)) || col.arrays[arr].fields[0];
+  const info = parentRef.target.arrays[arr];
+  const avail = info.statuses.find(x => /available/i.test(x)) || "available";
+  const out = bodySample(q);
+  const message = (raw.match(/"message"\s*:\s*"([^"]+)"/) || [])[1] || "Cancelled successfully";
+  const listKey = out && Object.keys(out).find(k => Array.isArray(out[k]));
+  const v = docVar(col.name), pv = docVar(parentRef.target.name);
+  const del = /delete|remove/i.test(raw);
+  const lines = [`      const { ${[idKey, ownerKey].filter(Boolean).join(", ")} } = req.body;`, "",
+    ...guard([idKey, ownerKey].filter(Boolean).map(f => `!mongoose.Types.ObjectId.isValid(${f})`).join(" || "), 400, js(`Invalid ${[idKey, ownerKey].filter(Boolean).join(" or ")}`)), "",
+    `      const ${v} = await db.${col.model}.findById(${idKey});`,
+    ...guard(`!${v}`, 404, js(`${col.model} not found`)),
+    ...(ownerKey ? guard(`String(${v}.${ownerKey}) !== String(${ownerKey})`, 403, js(`This ${singular(col.name)} does not belong to this ${ownerKey.replace(/Id$/, "")}`)) : []), "",
+    `      // give the ${arr} back to the ${singular(parentRef.target.name)}`,
+    `      const released = ${v}.${arr}.map((item) => item.${numKey});`,
+    `      const ${pv} = await db.${parentRef.target.model}.findById(${v}.${parentRef.field});`,
+    `      if (${pv}) {`,
+    `        ${pv}.${arr}.forEach((item) => {`,
+    `          if (released.includes(item.${numKey})) item.status = ${js(avail)};`,
+    `        });`,
+    `        await ${pv}.save();`,
+    `      }`, "",
+    del ? `      await db.${col.model}.deleteOne({ _id: ${v}._id });` : `      ${v}.status = "cancelled";\n      await ${v}.save();`, "",
+    `      return res.status(200).json({ message: ${js(message)}${listKey ? `, ${listKey}: released` : ""} });`];
+  return solution(q, contract, camel(col.name).toLowerCase(), `cancel${col.model}`, lines, "fa-cancel-embedded-booking");
 }
 
 // ═══ FA24 B5-style: sub-list from an array of references, create with embedded copies saved elsewhere ═══
@@ -3198,7 +3368,7 @@ function generateExtraSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
   const viaShape = outputShapeRead(q, contract, sampleJsons);
   if (viaShape) return viaShape;
-  for (const gen of [queryByRefNameSegment, registerLogin, jwtCreateWithStock, jwtReturnWithStock,
+  for (const gen of [ownerSummaryNested, listWithChildren, cancelEmbeddedBooking, queryByRefNameSegment, registerLogin, jwtCreateWithStock, jwtReturnWithStock,
     queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction,
     queryListWithRef, bridgeChildList, chainGroupReport,
     queryListFilter, groupByQuery, childSummary, entryStatusPatch, bulkAddToArray, bulkChildStatus,
@@ -3224,7 +3394,7 @@ const withData = fn => (q, contract, sampleJsons) => fn(q, contract, buildData(s
 // shapes that must run before the original CRUD generator (it would answer them with a plain save/find)
 function preCrudSolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
-  for (const gen of [queryByRefNameSegment, jwtCreateWithStock, jwtReturnWithStock, queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction, queryListWithRef, bridgeChildList, chainGroupReport, createWithDateRange, createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
+  for (const gen of [ownerSummaryNested, listWithChildren, cancelEmbeddedBooking, queryByRefNameSegment, jwtCreateWithStock, jwtReturnWithStock, queryByRefName, childListDeep, monthlyStatusReport, ownStatusAction, queryListWithRef, bridgeChildList, chainGroupReport, createWithDateRange, createWithSavedEmbeds, refArrayOfParent, listByRefParam, ownerSummary, listWithRefArray, bookEmbeddedSeats,
     createWithTotal, createWithLinks, bookSeats, createWithStock, createOrderWithStock, updateOrderItems, itemSalesReport]) {
     try {
       const out = gen(q, contract, data);

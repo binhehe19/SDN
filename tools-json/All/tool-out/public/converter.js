@@ -84,6 +84,12 @@ class JsonToSchemaConverter {
       products: "product",
       orders: "order",
       customers: "customer",
+      courses: "course",
+      houses: "house",
+      purchases: "purchase",
+      licenses: "license",
+      expenses: "expense",
+      responses: "response",
     };
 
     if (explicitMap[lower]) return explicitMap[lower];
@@ -104,7 +110,7 @@ class JsonToSchemaConverter {
     ) {
       singular = singular.slice(0, -2);
     } else if (
-      (singular.endsWith("ses") ||
+      ((singular.endsWith("ses") && /[^o]uses$/.test(singular)) ||
         singular.endsWith("xes") ||
         singular.endsWith("ches") ||
         singular.endsWith("shes")) &&

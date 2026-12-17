@@ -2171,7 +2171,12 @@ function buildInlineRouteFile(controllers, routes, questions) {
       blocks.push(note); r.inlineCode = note; continue;
     }
     one.imports.forEach(i => imports.add(i));
-    if (one.helpers) helpers.add(one.helpers);
+    // one helper per name: two questions may bring different bodies of the same helper (formatDate local / UTC)
+    if (one.helpers) {
+      const names = [...one.helpers.matchAll(/^const\s+(\w+)\s*=/gm)].map(m => m[1]);
+      const taken = [...helpers].some(h => names.some(n => new RegExp(`^const\\s+${n}\\s*=`, "m").test(h)));
+      if (!taken) helpers.add(one.helpers);
+    }
     blocks.push(one.code);
     r.inlineCode = one.code;   // shown in the Q<n> tab
   }
