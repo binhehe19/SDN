@@ -3406,7 +3406,7 @@ function preCrudSolution(q, contract, sampleJsons) {
 // FA24 shapes (Example without a 200 label): before every other generator, strictly gated
 function earlySolution(q, contract, sampleJsons) {
   const data = buildData(sampleJsons);
-  for (const gen of [listFromExample, parentWithChildrenExample, createParentWithChildren]) {
+  for (const gen of [labList, labParentChildren, labDeleteEntries, optionalEnumList, parentChildStats, createOrderChecked, listFromExample, parentWithChildrenExample, createParentWithChildren]) {
     try {
       const out = gen(q, contract, data);
       if (out) return out;
@@ -3414,4 +3414,472 @@ function earlySolution(q, contract, sampleJsons) {
   }
   return null;
 }
+
+// ═══ Lab12 / Lab34-style papers ═══
+// Lab12: "+ URI: /api/videos" with a loose body shape "{ videoId, name, authorName, comments: [ {authorName, content} ] }"
+// Lab34: optional ?category filter, customer order statistics, create order with stock checks
+// The generated code is kept beginner-simple: find / findById / for-loops / save.
+const BT = "`";
+
+// loose shape "{ a, b: [ {c, d} ], msg: 'text' }" -> object (bare keys become null, strings become { __str, quote })
+function looseShape(text, start) {
+  let i = start;
+  const ws = () => { while (i < text.length && /[\s.]/.test(text[i]) && !(text[i] === "." && /\w/.test(text[i + 1] || ""))) i++; };
+  function value() {
+    ws();
+    const ch = text[i];
+    if (ch === "{") {
+      i++; const o = {};
+      for (;;) {
+        ws();
+        if (i >= text.length) return undefined;
+        if (text[i] === "}") { i++; return o; }
+        if (text[i] === ",") { i++; continue; }
+        const m = text.slice(i).match(/^["']?(\w+)["']?/);
+        if (!m) return undefined;
+        i += m[0].length; ws();
+        if (text[i] === ":") { i++; const v = value(); if (v === undefined) return undefined; o[m[1]] = v; } else o[m[1]] = null;
+      }
+    }
+    if (ch === "[") {
+      i++; const a = [];
+      for (;;) {
+        ws();
+        if (i >= text.length) return undefined;
+        if (text[i] === "]") { i++; return a; }
+        if (text[i] === ",") { i++; continue; }
+        const v = value(); if (v === undefined) return undefined; a.push(v);
+      }
+    }
+    if (ch === "'" || ch === '"' || ch === BT) {
+      const end = text.indexOf(ch, i + 1);
+      if (end < 0) return undefined;
+      const s = text.slice(i + 1, end); i = end + 1; return { __str: s, quote: ch };
+    }
+    const m = text.slice(i).match(/^[\w.-]+/);
+    if (!m) return undefined;
+    i += m[0].length; return m[0];
+  }
+  const out = value();
+  return out === undefined ? null : out;
+}
+// "Status: 404 . Body: {...}" blocks (Lab12 cases) and the plain "Status: 200 + Body: ..." success
+function labCases(q) {
+  const raw = String(q.rawQuestion || "");
+  const out = [];
+  for (const m of raw.matchAll(/Status\s*:\s*(\d{3})[\s.+]*Body\s*:/gi)) {
+    const at = raw.slice(m.index + m[0].length).search(/[{[]/);
+    if (at < 0) continue;
+    const shape = looseShape(raw, m.index + m[0].length + at);
+    if (shape) out.push({ status: Number(m[1]), shape });
+  }
+  return out;
+}
+const isLab = q => /\+\s*URI\s*:/i.test(String(q.rawQuestion || ""));
+// error body {message: `Author with ${id} not found`} -> [key, js expr]
+function labError(shape) {
+  const [key, v] = Object.entries(shape || {})[0] || [];
+  if (!key || !v || !v.__str) return null;
+  return [key, v.quote === BT ? BT + v.__str + BT : js(v.__str)];
+}
+// reference fields inside embedded entries: comments[].author -> authors
+function subRefs(data, col, arr) {
+  const first = ((col.docs.find(d => (d[arr] || []).length) || {})[arr] || [])[0] || {};
+  const out = {};
+  for (const [k, v] of Object.entries(first)) {
+    if (!oid(v)) continue;
+    const target = colForSegment(data, k.replace(/Id$/, "")) || colByIdValue(data, v, k);
+    if (target) out[k] = target;
+  }
+  return out;
+}
+const textField = col => col.fields.find(f => /^(name|fullname|title)$/i.test(f)) || col.fields.find(f => typeof (col.docs[0] || {})[f] === "string");
+// "<ref><Field>" key -> field of the referenced collection (authorName -> name, productName -> name, sku -> sku)
+function refPart(key, refKey, target) {
+  const base = refKey.replace(/Id$/, "");
+  if (lc(key).startsWith(lc(base)) && key.length > base.length) {
+    return matchField(key.slice(base.length), target.fields) || (/name$/i.test(key) ? textField(target) : null);
+  }
+  return null;
+}
+const addPop = (pop, path, f) => { const cur = pop.get(path); if (!cur || !cur.split(" ").includes(f)) pop.set(path, cur ? cur + " " + f : f); };
+// output key -> expression on doc d; populate paths collected into pop (path -> fields)
+function labKey(key, col, data, d, pop) {
+  if (/^_?id$/i.test(key) || lc(key) === lc(camel(col.name) + "Id")) return d + "._id";
+  if (col.fields.includes(key) && !oid((col.docs[0] || {})[key])) return d + "." + key;
+  // <own name><Field>: authorName on authors -> name
+  const own = camel(col.name);
+  if (lc(key).startsWith(lc(own)) && key.length > own.length) {
+    const f = matchField(key.slice(own.length), col.fields) || (/name$/i.test(key) ? textField(col) : null);
+    if (f) return d + "." + f;
+  }
+  // count<Array>: countComments -> comments.length
+  const cnt = key.match(/^count(\w+)$/i);
+  if (cnt) { const a = col.fields.find(f => lc(f) === lc(cnt[1])); if (a) return d + "." + a + ".length"; }
+  for (const r of refFields(data, col)) {
+    if (r.many) continue;
+    const f = refPart(key, r.field, r.target);
+    if (f) { addPop(pop, r.field, f); return d + "." + r.field + "." + f; }
+  }
+  // "name" of a collection that only has a title
+  if (/^name$/i.test(key)) { const t = textField(col); if (t) return d + "." + t; }
+  return null;
+}
+// key of an embedded entry (authorName -> c.author.name, content -> c.content)
+function labSubKey(key, col, data, arr, e, pop) {
+  const first = ((col.docs.find(x => (x[arr] || []).length) || {})[arr] || [])[0] || {};
+  if (key in first && !oid(first[key])) return e + "." + key;
+  for (const [k, target] of Object.entries(subRefs(data, col, arr))) {
+    const f = refPart(key, k, target) || (key in target.docs[0] ? matchField(key, target.fields) : null);
+    if (f) { addPop(pop, arr + "." + k, f); return e + "." + k + "." + f; }
+  }
+  return null;
+}
+// properties of one document from a loose shape (embedded arrays mapped)
+function labProps(shape, col, data, d, pop, indent) {
+  const props = [];
+  for (const [k, v] of Object.entries(shape)) {
+    if (Array.isArray(v) && v[0] && typeof v[0] === "object" && col.fields.includes(k)) {
+      const e = singular(k).charAt(0);
+      const sub = [];
+      for (const sk of Object.keys(v[0])) { const ex = labSubKey(sk, col, data, k, e, pop); if (!ex) return null; sub.push(sk + ": " + ex); }
+      props.push(k + ": " + d + "." + k + ".map((" + e + ") => (" + objectLiteral(sub, indent + "  ") + "))");
+      continue;
+    }
+    if (v && v.__str) { props.push(k + ": " + js(v.__str)); continue; }
+    const ex = labKey(k, col, data, d, pop);
+    if (!ex) return null;
+    props.push(k + ": " + ex);
+  }
+  return props;
+}
+const popLines = (pop, indent) => [...pop].map(([p, f]) => indent + '.populate("' + p + '", "' + f + '")');
+// query chain: "await db.X.find(...)" + populate/sort lines, ending with ";"
+function chain(head, extra, indent) {
+  if (!extra.length) return [head + ";"];
+  return [head, ...extra.slice(0, -1).map(l => indent + l), indent + extra[extra.length - 1] + ";"];
+}
+
+// LAB-1: GET /videos -> every document, populated names, embedded entries mapped
+function labList(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (!isLab(q) || contract.method !== "GET" || p.length !== 1 || contract.query.length) return null;
+  const col = colForSegment(data, p[0]);
+  const ok = labCases(q).find(c => c.status === 200);
+  if (!col || !ok || !Array.isArray(ok.shape) || !ok.shape[0] || typeof ok.shape[0] !== "object") return null;
+  const d = docVar(col.name), pop = new Map();
+  const props = labProps(ok.shape[0], col, data, d, pop, "      ");
+  if (!props) return null;
+  const list = d + "s";
+  const lines = [
+    "      // lấy tất cả, populate để có tên thay cho id",
+    ...chain("      const " + list + " = await db." + col.model + ".find()", popLines(pop, ""), "        "), "",
+    "      // đổi mỗi phần tử sang đúng dạng đề yêu cầu",
+    "      const result = " + list + ".map((" + d + ") => (" + objectLiteral(props, "      ") + "));", "",
+    "      return res.status(200).json(result);"];
+  return solution(q, contract, camel(col.name).toLowerCase(), "list" + col.model + "s", lines, "fa-lab-list");
+}
+
+// LAB-2: GET /author/:id/videos -> 400 bad id, 404 parent not found, parent + its children
+function labParentChildren(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (!isLab(q) || contract.method !== "GET" || p.length !== 3 || !/^:\w+$/.test(p[1])) return null;
+  const parent = colForSegment(data, p[0]), child = colForSegment(data, p[2]);
+  if (!parent || !child || parent === child) return null;
+  const link = refFields(data, child).find(r => r.target === parent && !r.many);
+  const cases = labCases(q), ok = cases.find(c => c.status === 200);
+  if (!link || !ok || Array.isArray(ok.shape) || typeof ok.shape !== "object") return null;
+  const id = p[1].slice(1), pv = docVar(parent.name), cv = docVar(child.name);
+  const listKey = Object.keys(ok.shape).find(k => Array.isArray(ok.shape[k]));
+  if (!listKey || !ok.shape[listKey][0]) return null;
+  const pop = new Map();
+  const itemProps = labProps(ok.shape[listKey][0], child, data, cv, pop, "        ");
+  if (!itemProps) return null;
+  const outer = [];
+  for (const k of Object.keys(ok.shape)) {
+    if (k === listKey) { outer.push(k + ": " + cv + "s.map((" + cv + ") => (" + objectLiteral(itemProps, "        ") + "))"); continue; }
+    const ex = labKey(k, parent, data, pv, new Map());
+    if (!ex) return null;
+    outer.push(k + ": " + ex);
+  }
+  const e400 = labError(cases.find(c => c.status === 400)?.shape), e404 = labError(cases.find(c => c.status === 404)?.shape);
+  const lines = ["      const { " + id + " } = req.params;", ""];
+  if (e400) lines.push("      // id sai định dạng -> 400", "      if (!mongoose.Types.ObjectId.isValid(" + id + ")) {", "        return res.status(400).json({ " + e400[0] + ": " + e400[1] + " });", "      }", "");
+  lines.push("      const " + pv + " = await db." + parent.model + ".findById(" + id + ");");
+  if (e404) lines.push("      // không tìm thấy -> 404", "      if (!" + pv + ") {", "        return res.status(404).json({ " + e404[0] + ": " + e404[1] + " });", "      }");
+  lines.push("", "      // các " + child.name + " có " + link.field + " = id này",
+    ...chain("      const " + cv + "s = await db." + child.model + ".find({ " + link.field + ": " + id + " })", popLines(pop, ""), "        "), "",
+    "      return res.status(200).json(" + objectLiteral(outer, "      ") + ");");
+  return solution(q, contract, camel(parent.name).toLowerCase(), "get" + parent.model + cap(child.name), lines, "fa-lab-parent-children");
+}
+
+// LAB-3: DELETE /videos/:videoId/comments/:authorId -> remove every embedded entry of that ref, save
+function labDeleteEntries(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (!isLab(q) || contract.method !== "DELETE" || p.length !== 4 || !/^:\w+$/.test(p[1]) || !/^:\w+$/.test(p[3])) return null;
+  const col = colForSegment(data, p[0]);
+  const arr = col && col.fields.find(f => lc(f) === lc(p[2]));
+  if (!arr) return null;
+  const refKey = Object.keys(subRefs(data, col, arr)).find(k => lc(p[3].slice(1)).startsWith(lc(k.replace(/Id$/, ""))));
+  const ok = labCases(q).find(c => c.status === 200);
+  if (!refKey || !ok || Array.isArray(ok.shape) || typeof ok.shape !== "object") return null;
+  const id1 = p[1].slice(1), id2 = p[3].slice(1), d = docVar(col.name), e = singular(arr).charAt(0);
+  const outer = [];
+  for (const [k, v] of Object.entries(ok.shape)) {
+    if (v && v.__str) { outer.push(k + ": " + js(v.__str)); continue; }
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const inner = [];
+      for (const sk of Object.keys(v)) { const ex = labKey(sk, col, data, d, new Map()); if (!ex) return null; inner.push(sk + ": " + ex); }
+      outer.push(k + ": " + objectLiteral(inner, "      "));
+      continue;
+    }
+    return null;
+  }
+  const lines = [
+    "      const { " + id1 + ", " + id2 + " } = req.params;", "",
+    "      const " + d + " = await db." + col.model + ".findById(" + id1 + ");", "",
+    "      // giữ lại các " + arr + " KHÔNG phải của " + refKey + " này = xóa hết " + arr + " của " + refKey + " đó",
+    "      " + d + "." + arr + " = " + d + "." + arr + ".filter((" + e + ") => " + e + "." + refKey + ".toString() !== " + id2 + ");",
+    "      await " + d + ".save();", "",
+    "      return res.status(200).json(" + objectLiteral(outer, "      ") + ");"];
+  return solution(q, contract, camel(col.name).toLowerCase(), "delete" + cap(singular(arr)) + "s", lines, "fa-lab-delete-entries");
+}
+
+// LAB34-1: GET /products?category=X - optional, must be one of the listed values, sorted
+function optionalEnumList(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 1 || contract.query.length !== 1) return null;
+  const col = colForSegment(data, p[0]), field = contract.query[0];
+  const r = rules(q);
+  if (!col || !col.fields.includes(field) || !new RegExp("\\b" + field + "\\b[^\\n]*optional", "i").test(r)) return null;
+  const vm = r.match(/must\s+be\s+(?:one\s+of\s*:?\s*)?([A-Za-z]\w*(?:\s*,\s*[A-Za-z]\w*)*\s*,?\s*or\s+[A-Za-z]\w*)/i);
+  const values = vm ? vm[1].split(/\s*(?:,|\bor\b)\s*/i).map(s => s.trim()).filter(Boolean)
+    : [...new Set(col.docs.map(d => d[field]).filter(v => typeof v === "string"))];
+  const sample = successSample(q);
+  if (!sample || !Array.isArray(sample.json) || !sample.json[0]) return null;
+  const d = docVar(col.name), props = [];
+  for (const k of Object.keys(sample.json[0])) {
+    const f = /^_?id$/i.test(k) ? "_id" : matchField(k, col.fields);
+    if (!f) return null;
+    props.push(k + ": " + d + "." + f);
+  }
+  const s = sortAny(q);
+  const sort = s ? ".sort({ " + s.field + ": " + s.dir + " })" : "";
+  const e = pickError(errors(q), 400, new RegExp("Invalid\\s+" + field, "i"));
+  const msg = e ? paramMessage(e.message, field) : BT + "Invalid " + field + ": ${" + field + "}" + BT;
+  const list = d + "s";
+  const lines = [
+    "      const { " + field + " } = req.query;", "",
+    "      // có truyền " + field + " mà không nằm trong danh sách cho phép -> 400",
+    "      const allowed = " + js(values) + ";",
+    "      if (" + field + " && !allowed.includes(" + field + ")) {",
+    "        return res.status(400).json({ error: " + msg + " });", "      }", "",
+    "      // có " + field + " thì lọc, không có thì lấy hết" + (s ? "; sắp xếp " + s.field + (s.dir < 0 ? " giảm dần" : " tăng dần") : ""),
+    "      let " + list + ";",
+    "      if (" + field + ") {",
+    "        " + list + " = await db." + col.model + ".find({ " + field + ": " + field + " })" + sort + ";",
+    "      } else {",
+    "        " + list + " = await db." + col.model + ".find()" + sort + ";",
+    "      }", "",
+    "      const result = " + list + ".map((" + d + ") => (" + objectLiteral(props, "      ") + "));", "",
+    "      return res.status(200).json(result);"];
+  return solution(q, contract, camel(col.name).toLowerCase(), "list" + col.model + "s", lines, "fa-lab-optional-enum-list");
+}
+
+// LAB34-2: GET /customers/:customerId/orders -> parent fields, total<Children>, sum where status is NOT X, children sorted with items
+function parentChildStats(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "GET" || p.length !== 3 || !/^:\w+$/.test(p[1])) return null;
+  const parent = colForSegment(data, p[0]), child = colForSegment(data, p[2]);
+  const sample = successSample(q);
+  if (!parent || !child || parent === child || !sample || Array.isArray(sample.json) || typeof sample.json !== "object") return null;
+  const link = refFields(data, child).find(r => r.target === parent && !r.many);
+  const listKey = Object.keys(sample.json).find(k => Array.isArray(sample.json[k]) && lc(k) === lc(p[2]));
+  if (!link || !listKey || !sample.json[listKey][0]) return null;
+  const r = rules(q);
+  const sum = r.match(/(\w+)\s*:\s*sum\s+of\s+(\w+)[^\n]*?status\s+is\s+NOT\s+([A-Z_]+)/i);
+  const countKey = Object.keys(sample.json).find(k => /^total/i.test(k) && lc(k).includes(lc(singular(p[2]))));
+  if (!sum || !countKey || !child.fields.includes(sum[2])) return null;
+  const id = p[1].slice(1), pv = docVar(parent.name), cv = docVar(child.name), list = cv + "s";
+  const childItem = sample.json[listKey][0];
+  const arrKey = Object.keys(childItem).find(k => Array.isArray(childItem[k]) && child.fields.includes(k));
+  const pop = new Map(), cProps = [];
+  for (const k of Object.keys(childItem)) {
+    if (k === arrKey) continue;
+    const f = matchField(k, child.fields);
+    if (!f) return null;
+    cProps.push(k + ": " + cv + "." + f);
+  }
+  if (arrKey) {
+    const refs = Object.entries(subRefs(data, child, arrKey));
+    const first = ((child.docs.find(x => (x[arrKey] || []).length) || {})[arrKey] || [])[0] || {};
+    const formula = r.match(/(\w+)\s*=\s*(\w+)\s*[x×*]\s*(\w+)/i);
+    const sub = [];
+    for (const k of Object.keys((childItem[arrKey] || [])[0] || {})) {
+      if (k in first && !oid(first[k])) { sub.push(k + ": i." + k); continue; }
+      if (formula && formula[1] === k) { sub.push(k + ": i." + formula[2] + " * i." + formula[3]); continue; }
+      let done = false;
+      for (const [rk, target] of refs) {
+        const f = matchField(k, target.fields) || refPart(k, rk, target);
+        if (f) { addPop(pop, arrKey + "." + rk, f); sub.push(k + ": i." + rk + "." + f); done = true; break; }
+      }
+      if (!done) return null;
+    }
+    cProps.push(arrKey + ": " + cv + "." + arrKey + ".map((i) => (" + objectLiteral(sub, "          ") + "))");
+  }
+  const outer = [];
+  for (const k of Object.keys(sample.json)) {
+    if (k === listKey) { outer.push(k + ": " + list + ".map((" + cv + ") => (" + objectLiteral(cProps, "        ") + "))"); continue; }
+    if (k === countKey) { outer.push(k + ": " + list + ".length"); continue; }
+    if (k === sum[1]) { outer.push(k + ": " + k); continue; }
+    const f = matchField(k, parent.fields);
+    if (!f) return null;
+    outer.push(k + ": " + pv + "." + f);
+  }
+  const sm = r.match(/sorted\s+by\s+(\w+)\s+(asc|desc)/i);
+  const s = sm ? { field: sm[1], dir: /^desc/i.test(sm[2]) ? -1 : 1 } : sortAny(q);
+  const e400 = pickError(errors(q), 400, /Invalid/i), e404 = pickError(errors(q), 404, /./);
+  const extra = [...popLines(pop, ""), ...(s ? [".sort({ " + s.field + ": " + s.dir + " })"] : [])];
+  const lines = [
+    "      const { " + id + " } = req.params;", "",
+    "      if (!mongoose.Types.ObjectId.isValid(" + id + ")) {",
+    "        return res.status(400).json({ error: " + (e400 ? paramMessage(e400.message, id) : js("Invalid " + id)) + " });", "      }", "",
+    "      const " + pv + " = await db." + parent.model + ".findById(" + id + ");",
+    "      if (!" + pv + ") {",
+    "        return res.status(404).json({ error: " + (e404 ? paramMessage(e404.message, id) : js(parent.model + " not found")) + " });", "      }", "",
+    "      // các " + child.name + " của " + singular(parent.name) + " này" + (s ? ", sắp xếp " + s.field + (s.dir < 0 ? " giảm dần (mới nhất trước)" : " tăng dần") : ""),
+    ...chain("      const " + list + " = await db." + child.model + ".find({ " + link.field + ": " + id + " })", extra, "        "), "",
+    "      // cộng " + sum[2] + " của các " + child.name + " KHÔNG bị " + sum[3],
+    "      let " + sum[1] + " = 0;",
+    "      for (const " + cv + " of " + list + ") {",
+    "        if (" + cv + ".status !== " + js(sum[3]) + ") {",
+    "          " + sum[1] + " = " + sum[1] + " + " + cv + "." + sum[2] + ";", "        }", "      }", "",
+    "      return res.status(200).json(" + objectLiteral(outer, "      ") + ");"];
+  return solution(q, contract, camel(parent.name).toLowerCase(), "get" + parent.model + "Stats", lines, "fa-lab-parent-child-stats");
+}
+
+// LAB34-3: POST /orders { customerId, items: [{ productId, quantity }] } -> every check first, then create + decrease stock
+function createOrderChecked(q, contract, data) {
+  const p = parts(contract.endpoint);
+  if (contract.method !== "POST" || p.length !== 1) return null;
+  const order = colForSegment(data, p[0]), body = requestBody(q), sample = successSample(q);
+  if (!order || !body || !sample || sample.status !== 201 || Array.isArray(sample.json)) return null;
+  const parentKey = Object.keys(body).find(k => /Id$/.test(k) && typeof body[k] === "string");
+  const arrKey = Object.keys(body).find(k => Array.isArray(body[k]) && body[k][0] && typeof body[k][0] === "object");
+  if (!parentKey || !arrKey || !order.arrays[arrKey]) return null;
+  const itemRefKey = Object.keys(body[arrKey][0]).find(k => /Id$/.test(k));
+  const qtyKey = Object.keys(body[arrKey][0]).find(k => k !== itemRefKey && typeof body[arrKey][0][k] === "number");
+  const parent = colForSegment(data, parentKey.replace(/Id$/, "")), prod = itemRefKey && colForSegment(data, itemRefKey.replace(/Id$/, ""));
+  if (!parent || !prod || !qtyKey) return null;
+  const stockF = prod.fields.find(f => /stock|available/i.test(f)), priceF = prod.fields.find(f => /price/i.test(f));
+  const unitF = order.arrays[arrKey].fields.find(f => /price/i.test(f));
+  const codeF = order.fields.find(f => /code$/i.test(f)), dateF = order.fields.find(f => /date/i.test(f)), totalF = order.fields.find(f => /total/i.test(f));
+  if (!stockF || !priceF || !unitF || !totalF) return null;
+  const r = rules(q), errs = errors(q);
+  const pre = r.match(/=\s*"(\w+)"\s*\+\s*\(number\s+of\s+existing\s+\w+\s*\+\s*1\)\s*padded\s+to\s+(\d+)/i);
+  const status = r.match(/status\s*=\s*"(\w+)"/i)?.[1];
+  const blocked = r.match(/status\s+is\s+([A-Z_]{3,})/)?.[1];
+  const E = (st, re, fb) => { const e = pickError(errs, st, re); return e ? e.message : fb; };
+  const pv = docVar(parent.name), rv = docVar(prod.name), ov = docVar(order.name);
+  const esc = m => m.replace(/[`\\]/g, x => "\\" + x);
+  const idMsg = (m, expr) => BT + esc(m).replace(/\b[0-9a-f]{24}\b/i, "${" + expr + "}") + BT;
+  const codeOf = c => c.fields.find(f => /code$|^sku$/i.test(f));
+  const pc = codeOf(parent), rc = codeOf(prod);
+  if (!rc) return null;
+  const blockedExpr = BT + esc(E(400, /blocked/i, parent.model + " is " + blocked)).replace(/\b[A-Z]+\d{2,}\b/, "${" + pv + "." + pc + "}") + BT;
+  const stockExpr = BT + esc(E(400, /stock/i, "Not enough " + stockF + " for P000: available 0, requested 0"))
+    .replace(/\b[A-Z]+\d{2,}\b/, "${" + rv + "." + rc + "}")
+    .replace(/(available\s+)\d+/i, "$1${" + rv + "." + stockF + "}")
+    .replace(/(requested\s+)\d+/i, "$1${item." + qtyKey + "}") + BT;
+  // response: { message, order: {...}, updatedStock: [...] }
+  const sj = sample.json;
+  const okKey = Object.keys(sj).find(k => sj[k] && typeof sj[k] === "object" && !Array.isArray(sj[k]));
+  const stockKey = Object.keys(sj).find(k => Array.isArray(sj[k]));
+  if (!okKey) return null;
+  const oProps = [];
+  for (const k of Object.keys(sj[okKey])) {
+    if (/^_?id$/i.test(k)) { oProps.push(k + ": " + ov + "._id"); continue; }
+    if (k === arrKey) {
+      const sub = [];
+      for (const sk of Object.keys((sj[okKey][k] || [])[0] || {})) {
+        if (sk === qtyKey) sub.push(sk + ": " + arrKey + "[i]." + qtyKey);
+        else if (sk === unitF) sub.push(sk + ": products[i]." + priceF);
+        else if (/^sub\s*total$/i.test(sk)) sub.push(sk + ": " + arrKey + "[i]." + qtyKey + " * products[i]." + priceF);
+        else {
+          const f = matchField(sk, prod.fields) || refPart(sk, itemRefKey, prod);
+          if (!f) return null;
+          sub.push(sk + ": products[i]." + f);
+        }
+      }
+      oProps.push(k + ": " + arrKey + ".map((item, i) => (" + objectLiteral(sub, "          ") + "))");
+      continue;
+    }
+    if (order.fields.includes(k)) { oProps.push(k + ": " + ov + "." + k); continue; }
+    const f = matchField(k, parent.fields);
+    if (!f) return null;
+    oProps.push(k + ": " + pv + "." + f);
+  }
+  const outer = [];
+  for (const [k, v] of Object.entries(sj)) {
+    if (k === okKey) outer.push(k + ": " + objectLiteral(oProps, "        "));
+    else if (k === stockKey) outer.push(k + ": products.map((" + rv + ") => ({ " + rc + ": " + rv + "." + rc + ", " + stockF + ": " + rv + "." + stockF + " }))");
+    else if (typeof v === "string") outer.push(k + ": " + js(v));
+    else return null;
+  }
+  const g = (cond, st, msg, ind = "      ") => [ind + "if (" + cond + ") {", ind + "  return res.status(" + st + ").json({ error: " + msg + " });", ind + "}"];
+  const lines = [
+    "      const { " + parentKey + ", " + arrKey + " } = req.body;", "",
+    "      // 1. thiếu dữ liệu",
+    ...g("!" + parentKey + " || !Array.isArray(" + arrKey + ") || " + arrKey + ".length === 0", 400, js(E(400, /required/i, parentKey + " and " + arrKey + " are required"))), "",
+    "      // 2. " + parentKey + " sai định dạng",
+    ...g("!mongoose.Types.ObjectId.isValid(" + parentKey + ")", 400, BT + "Invalid " + parentKey + ": ${" + parentKey + "}" + BT), "",
+    "      // 3. từng item: " + itemRefKey + " hợp lệ, " + qtyKey + " là số nguyên dương",
+    "      for (const item of " + arrKey + ") {",
+    ...g("!mongoose.Types.ObjectId.isValid(item." + itemRefKey + ")", 400, BT + "Invalid " + itemRefKey + ": ${item." + itemRefKey + "}" + BT, "        "),
+    ...g("typeof item." + qtyKey + " !== \"number\" || !Number.isInteger(item." + qtyKey + ") || item." + qtyKey + " <= 0", 400, js(E(400, new RegExp(qtyKey, "i"), qtyKey + " must be a positive integer")), "        "),
+    "      }", "",
+    "      // 4. trùng " + itemRefKey,
+    "      const seen = [];",
+    "      for (const item of " + arrKey + ") {",
+    ...g("seen.includes(String(item." + itemRefKey + "))", 400, BT + "Duplicate " + itemRefKey + ": ${item." + itemRefKey + "}" + BT, "        "),
+    "        seen.push(String(item." + itemRefKey + "));",
+    "      }", "",
+    "      // 5. " + singular(parent.name) + " không tồn tại" + (blocked ? " / bị " + blocked : ""),
+    "      const " + pv + " = await db." + parent.model + ".findById(" + parentKey + ");",
+    ...g("!" + pv, 404, idMsg(E(404, new RegExp(parent.model, "i"), parent.model + " with id = 000000000000000000000000 not found"), parentKey)),
+    ...(blocked && pc ? g(pv + ".status === " + js(blocked), 400, blockedExpr) : []), "",
+    "      // 6. từng " + singular(prod.name) + ": phải tồn tại và đủ " + stockF + " (chưa ghi gì vào DB)",
+    "      const products = [];",
+    "      for (const item of " + arrKey + ") {",
+    "        const " + rv + " = await db." + prod.model + ".findById(item." + itemRefKey + ");",
+    ...g("!" + rv, 404, idMsg(E(404, new RegExp(prod.model, "i"), prod.model + " with id = 000000000000000000000000 not found"), "item." + itemRefKey), "        "),
+    ...g(rv + "." + stockF + " < item." + qtyKey, 400, stockExpr, "        "),
+    "        products.push(" + rv + ");",
+    "      }", "",
+    "      // 7. tạo " + singular(order.name) + ": giá lấy từ " + singular(prod.name) + ", tổng = cộng " + qtyKey + " x giá",
+    "      const orderItems = [];",
+    "      let " + totalF + " = 0;",
+    "      for (let i = 0; i < " + arrKey + ".length; i++) {",
+    "        orderItems.push({ " + itemRefKey + ": products[i]._id, " + qtyKey + ": " + arrKey + "[i]." + qtyKey + ", " + unitF + ": products[i]." + priceF + " });",
+    "        " + totalF + " = " + totalF + " + " + arrKey + "[i]." + qtyKey + " * products[i]." + priceF + ";",
+    "      }",
+    ...(pre && codeF ? ["      const count = await db." + order.model + ".countDocuments();",
+      "      const " + codeF + " = " + js(pre[1]) + " + String(count + 1).padStart(" + pre[2] + ", \"0\");"] : []),
+    "      const " + ov + " = await db." + order.model + ".create({",
+    ...(pre && codeF ? ["        " + codeF + ": " + codeF + ","] : []),
+    "        " + parentKey + ": " + parentKey + ",",
+    ...(dateF ? ["        " + dateF + ": new Date(),"] : []),
+    ...(status ? ["        status: " + js(status) + ","] : []),
+    "        " + arrKey + ": orderItems,",
+    "        " + totalF + ": " + totalF + ",",
+    "      });", "",
+    "      // 8. trừ " + stockF + " của từng " + singular(prod.name),
+    "      for (let i = 0; i < products.length; i++) {",
+    "        products[i]." + stockF + " = products[i]." + stockF + " - " + arrKey + "[i]." + qtyKey + ";",
+    "        await products[i].save();",
+    "      }", "",
+    "      return res.status(201).json(" + objectLiteral(outer, "      ") + ");"];
+  return solution(q, contract, camel(order.name).toLowerCase(), "create" + order.model, lines, "fa-lab-create-order-checked");
+}
+
 module.exports = { generateExtraSolution, outputShapeRead, preCrudSolution, earlySolution };

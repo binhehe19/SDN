@@ -160,6 +160,12 @@ function splitIntoQuestions(ocrText) {
       blocks.push({ questionNum: parseInt(numMatch[1]), rawText: part.trim() });
     }
   });
+  if (blocks.length) return blocks;
+  // Lab-style papers: "1. Get all videos" ... "+ URI: /api/videos" (no "Question N" headings)
+  for (const part of ocrText.split(/(?=^[ \t]*\d+\.\s+[A-Za-z])/m)) {
+    const numMatch = part.match(/^[ \t]*(\d+)\.\s+/);
+    if (numMatch && /\bUR[LI]\s*:/i.test(part)) blocks.push({ questionNum: parseInt(numMatch[1]), rawText: part.trim() });
+  }
   return blocks;
 }
 
@@ -262,7 +268,7 @@ function inferModelName(spec, sampleJsons) {
 
 // ─── Helper: check if route is auth-related (skip generation) ───
 function isAuthRoute(spec) {
-  return /login|logout|register|protect|verify|auth/i.test(spec.url || '');
+  return /login|logout|register|protect|verify|\/auth(?:\/|$)/i.test(spec.url || '');
 }
 
 // ─── Helper: generate route code from pattern library ───

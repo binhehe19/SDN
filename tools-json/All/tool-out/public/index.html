@@ -438,7 +438,11 @@ async function runOcrOnly() {
 async function runPipeline() {
   const selected = getSelectedImages();
   const manual = document.getElementById("manualText").value.trim();
-  if (!selected.length && !manual) return alert("Select images or provide manual text");
+  if (!selected.length && !manual) {
+    // Only JSON loaded: just generate the models.
+    if (loadedJsons && Object.keys(loadedJsons).length) return genModelsOnly();
+    return alert("Select images or provide manual text");
+  }
 
   const btn = document.getElementById("btnPipeline");
   btn.disabled = true;

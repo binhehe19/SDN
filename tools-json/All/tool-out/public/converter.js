@@ -501,8 +501,11 @@ class JsonToSchemaConverter {
     code += `);\n\n`;
 
     if (nodeInfo && nodeInfo.reverseRefs && nodeInfo.reverseRefs.length > 0) {
+      const virtualNames = new Set();
       for (const rev of nodeInfo.reverseRefs) {
-        if (!fields[rev.childCollection]) {
+        // Same child linked twice (e.g. author and comments.author): keep the first one only.
+        if (!fields[rev.childCollection] && !virtualNames.has(rev.childCollection)) {
+          virtualNames.add(rev.childCollection);
           code += `// Virtual populate child collection: ${rev.childModel}\n`;
           code += `${schemaVarName}.virtual("${rev.childCollection}", {\n`;
           code += `  ref: "${rev.childModel}",\n`;
