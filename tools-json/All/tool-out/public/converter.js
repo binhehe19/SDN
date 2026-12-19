@@ -269,7 +269,10 @@ class JsonToSchemaConverter {
       } else if (detected.type === "Array" && detected.items.length > 0) {
         const firstItem = detected.items[0];
         if (typeof firstItem === "object" && firstItem !== null && !firstItem.$oid && !firstItem.$date) {
-          const subFields = this.analyzeDocument(firstItem, collectionName);
+          let subFields = this.analyzeDocument(firstItem, collectionName);
+          // embedded entries with their own text id (seats: [{ _id: "A1", type: "VIP" }]):
+          // without _id: String, Mongoose casts "A1" to ObjectId and the code is lost
+          if (typeof firstItem._id === "string") subFields = { _id: { type: "String" }, ...subFields };
           fields[key] = { type: "ArrayOfObjects", subSchema: subFields };
         } else {
           const itemType = this.detectType(firstItem, key);
